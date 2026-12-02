@@ -44,6 +44,7 @@ import { backingStateOf } from "./accounting-auto-journal-guards.ts";
 import { recordAudit } from "./core-audit.ts";
 import { idempotentPaymentAdminWrite } from "./payment-admin-idempotency.ts";
 import { authorize } from "./payment-admin.service.ts";
+import { assertNotProviderRefunded } from "./payment-provider-refunded-guard.ts";
 import { appendPaymentEvent } from "./payment-support.ts";
 import type { Tx } from "./permission-resolver.ts";
 import { owedPartOf } from "./pos-refund-gateway-followup.ts";
@@ -176,6 +177,22 @@ async function lockPart(
       .for("update");
 }
 
+/** The gateway request failed here, but the provider may have paid anyway
+ * (refunded after paid, open recon hold, provider refunds over net): marking
+ * the part as paid back by hand would then pay the guest twice. Under the
+ * intent lock; a part with no intent has nothing to check. */
+async function assertProviderNotRefunded(
+  tx: Tx,
+  tenantId: TenantId,
+  paymentIntentId: string | null,
+): Promise<void> {
+  if (paymentIntentId === null) return;
+  await assertNotProviderRefunded(tx, tenantId, {
+    paymentIntentId,
+    unallocatedFundId: null,
+  });
+}
+
 export async function proposePosGatewayManualClose(
   context: ScopedTenantContext,
   actor: string,
@@ -201,6 +218,7 @@ export async function proposePosGatewayManualClose(
       "pos-gateway-manual-close.propose",
       body,
       async () => {
+        await assertProviderNotRefunded(tx, tenantId, body.paymentIntentId);
         const part = await owedPartOf(tx, refund, body.paymentIntentId);
         if (!part)
           throw conflict(
@@ -325,6 +343,7 @@ export async function approvePosGatewayManualClose(
             "POS_GATEWAY_CLOSE_DECIDED",
             `This proposal is already ${row.status}.`,
           );
+        await assertProviderNotRefunded(tx, tenantId, row.paymentIntentId);
         // Derived again under the locks: what is owed now, never what it was.
         const part = await owedPartOf(tx, refund, row.paymentIntentId);
         if (!part || Number(row.amountIdr) > part.owedIdr)

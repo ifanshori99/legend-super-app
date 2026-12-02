@@ -997,3 +997,42 @@ describe("legend-e20gv no double payment", () => {
     ]);
   });
 });
+
+describe("legend-e20gv provider already refunded (K1)", () => {
+  /** The gateway request failed here, but the provider turns out to have paid. */
+  async function providerPaid(intentId: string) {
+    await asOwner(async (client) => {
+      const { rowCount } = await client.query(
+        "UPDATE payment_intents SET provider_refunded_after_paid_at = now() WHERE tenant_id = $1 AND id = $2",
+        [seededTenantId, intentId],
+      );
+      expect(rowCount).toBe(1);
+    });
+  }
+
+  it("a proposal for an intent the provider already refunded is 409 PROVIDER_REFUNDED", async () => {
+    const { sale, posRefundId } = await failedRequest(40_000);
+    await providerPaid(sale.intentId);
+    const res = await propose(staff.client, posRefundId, sale.intentId, 40_000);
+    expect(res.status).toBe(409);
+    expect(res.body.error?.code ?? res.body.code).toBe("PROVIDER_REFUNDED");
+  });
+
+  it("an approval after the provider turned out to have paid is 409 and stays proposed", async () => {
+    const { sale, posRefundId } = await failedRequest(40_000);
+    const closeId = (
+      (await propose(staff.client, posRefundId, sale.intentId, 40_000)).body
+        .data as Close
+    ).id;
+    await providerPaid(sale.intentId);
+    const res = await approve(finance, closeId);
+    expect(res.status).toBe(409);
+    expect(res.body.error?.code ?? res.body.code).toBe("PROVIDER_REFUNDED");
+    expect(await eventsOf(closeId)).toEqual([]);
+    const { rows } = await owner.query<{ status: string }>(
+      "SELECT status FROM pos_gateway_manual_closes WHERE id = $1",
+      [closeId],
+    );
+    expect(rows[0]?.status).toBe("proposed");
+  });
+});
