@@ -13,7 +13,9 @@ import {
   createUlid,
   decodeCursor,
   encodeCursor,
+  isoDateTimeSchema,
   outletIdSchema,
+  uuidSchema,
   uuidToUlid,
   type ScopedTenantContext,
 } from "@starter/shared/core";
@@ -351,6 +353,24 @@ export async function settleSystemRefundFailure(
 }
 
 /**
+ * A follow-up list cursor: `[createdAt or heldAt (ISO), id (uuid)]`. A cursor
+ * that does not decode or has other parts answers 422, never a database error.
+ */
+function parseFollowupCursor(cursor: string): [string, string] {
+  let key: ReturnType<typeof decodeCursor>;
+  try {
+    key = decodeCursor(cursor);
+  } catch {
+    throw new HttpError(422, "VALIDATION_ERROR", "Invalid cursor.");
+  }
+  const at = isoDateTimeSchema.safeParse(key[0]);
+  const id = uuidSchema.safeParse(key[1]);
+  if (key.length !== 2 || !at.success || !id.success)
+    throw new HttpError(422, "VALIDATION_ERROR", "Invalid cursor.");
+  return [at.data, id.data];
+}
+
+/**
  * Failed system refunds that still leave the guest owed money, newest first.
  * Derived on every read: the latest failed refund of a payment by a follow-up
  * requester, while the payment still has a refundable balance above zero
@@ -379,13 +399,9 @@ export async function listRefundFollowups(
       FOLLOWUP_ACTORS.map((name) => sql`${name}`),
       sql`, `,
     );
-    let after: [string, string] | null = null;
-    if (query.cursor) {
-      const [at, id] = decodeCursor(query.cursor);
-      if (typeof at !== "string" || typeof id !== "string")
-        throw new HttpError(422, "VALIDATION_ERROR", "Invalid cursor.");
-      after = [at, id];
-    }
+    let after: [string, string] | null = query.cursor
+      ? parseFollowupCursor(query.cursor)
+      : null;
     const found: { refund: Refund; remaining: bigint; attempts: number }[] = [];
     const batch = Math.max(query.limit + 1, 50);
     // Rows whose balance was computed this request; the cursor of the last one
@@ -564,13 +580,7 @@ export async function listHeldRecoveryFollowups(
       "payment.transaction.view",
       query.outletId,
     );
-    let after: [string, string] | null = null;
-    if (query.cursor) {
-      const [at, id] = decodeCursor(query.cursor);
-      if (typeof at !== "string" || typeof id !== "string")
-        throw new HttpError(422, "VALIDATION_ERROR", "Invalid cursor.");
-      after = [at, id];
-    }
+    const after = query.cursor ? parseFollowupCursor(query.cursor) : null;
     // Lazy import: import cycle (order-recovery-refund -> payment-refund.service
     // -> this module).
     const { heldIssues, MAX_HELD_LIST_SCAN } =

@@ -15,6 +15,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  encodeCursor,
   tenantIdSchema,
   ulidToUuid,
   type ScopedTenantContext,
@@ -30,11 +31,17 @@ import {
   deliverOrderRecoveryRefundEvent,
   replayHeldRecoveryRefunds,
 } from "../services/order-recovery-refund.ts";
-import { __resetHeldReplayCursorsForTest } from "../services/order-recovery-held.ts";
+import {
+  __resetHeldReplayCursorsForTest,
+  sweepHeldRecoveryRefunds,
+} from "../services/order-recovery-held.ts";
 import { listHeldRecoveryFollowups } from "../services/system-refund-followup.ts";
 import { resolveRefundReconHold } from "../services/refund-recon-hold.service.ts";
 import { settleRefundFromChain } from "../services/payment-refund.service.ts";
-import { runHeldRecoveryRefundSweep } from "../worker/held-recovery-refund.job.ts";
+import {
+  __resetHeldSweepThrottleForTest,
+  runHeldRecoveryRefundSweep,
+} from "../worker/held-recovery-refund.job.ts";
 import {
   CART_TOTAL,
   PRICES,
@@ -42,6 +49,7 @@ import {
   type World,
 } from "./order-recovery-helpers.ts";
 import { owner } from "./floor-test-helpers.ts";
+import { agent, originHeader, signUp } from "./helpers.ts";
 
 let w: World;
 let financeUserId = "";
@@ -66,30 +74,35 @@ function tenantScope(tenantId: string): ScopedTenantContext {
   );
 }
 
-beforeAll(async () => {
-  w = await createWorld();
+/** The finance role and the refund approval policy a world needs. */
+async function prepare(world: World): Promise<string> {
   const roleId = randomUUID();
   await owner.query(
     `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, mfa_required, allowed_scope_types)
      VALUES ($1, $2, 'Finance Uji 3yi4x', true, 'owner', $3, false, '["tenant"]')`,
     [
       roleId,
-      w.tenant.tenantId,
+      world.tenant.tenantId,
       JSON.stringify(["payment.reconcile", "payment.transaction.view"]),
     ],
   );
-  financeUserId = w.approverUserId;
   await owner.query(
     `INSERT INTO role_assignments
        (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
      VALUES ($1, $2, $3, 'tenant', NULL, now() - interval '1 minute', $2)`,
-    [w.tenant.tenantId, financeUserId, roleId],
+    [world.tenant.tenantId, world.approverUserId, roleId],
   );
   await owner.query(
     `INSERT INTO approval_policies (tenant_id, action_type, threshold_idr, approver_role_id, levels)
      VALUES ($1, 'refund', 0, $2, 1)`,
-    [w.tenant.tenantId, w.ids.supervisorRole],
+    [world.tenant.tenantId, world.ids.supervisorRole],
   );
+  return world.approverUserId;
+}
+
+beforeAll(async () => {
+  w = await createWorld();
+  financeUserId = await prepare(w);
 }, 120_000);
 
 afterAll(async () => {
@@ -241,7 +254,7 @@ async function replayThrows<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-const sweep = () => runHeldRecoveryRefundSweep(tenantScope(w.tenant.tenantId));
+const sweep = () => sweepHeldRecoveryRefunds(tenantScope(w.tenant.tenantId));
 
 async function replayIsolated(intentId: string, holdId: string) {
   const context = tenantScope(w.tenant.tenantId);
@@ -446,5 +459,203 @@ describe("legend-3yi4x held ORD-09 refunds are visible, alarmed and swept", () =
     );
     expect(await issueRefunds(made.issueId)).toHaveLength(1);
     expect(await heldItem(made.issueId)).toBeUndefined();
+  });
+});
+
+// ---- the follow-up list over HTTP -------------------------------------------
+
+const HELD_PATH = "/api/payments/admin/refunds/follow-ups/held";
+
+describe("legend-3yi4x the held follow-up list over HTTP", () => {
+  let w2: World;
+  let finance: { client: ReturnType<typeof agent> };
+  let noPermission: { client: ReturnType<typeof agent> };
+  let outletOnly: { client: ReturnType<typeof agent> };
+  let finance2: { client: ReturnType<typeof agent> };
+  let first: Held;
+  let second: Held;
+  let foreign: Held;
+
+  type Held = Awaited<ReturnType<typeof heldRoti>>;
+
+  async function user(
+    world: World,
+    permissions: string[],
+    scope: { type: "tenant" } | { type: "outlet"; outletId: string },
+  ) {
+    const roleId = randomUUID();
+    await owner.query(
+      `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, mfa_required, allowed_scope_types)
+       VALUES ($1, $2, $3, false, NULL, $4, false, '["tenant","outlet"]')`,
+      [
+        roleId,
+        world.tenant.tenantId,
+        `Penonton Uji ${roleId.slice(0, 6)}`,
+        JSON.stringify(permissions),
+      ],
+    );
+    const client = agent(world.app);
+    await signUp(client, "Penonton Held");
+    const session = await client.get("/api/auth/get-session");
+    const userId = session.body.user.id as string;
+    await owner.query(
+      `INSERT INTO role_assignments
+         (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+       VALUES ($1, $2, $3, $4, $5, now() - interval '1 minute', $2)`,
+      [
+        world.tenant.tenantId,
+        userId,
+        roleId,
+        scope.type,
+        scope.type === "outlet" ? scope.outletId : null,
+      ],
+    );
+    return { client };
+  }
+
+  const get = (
+    who: { client: ReturnType<typeof agent> },
+    world: World,
+    query = "",
+  ) =>
+    who.client
+      .get(`${HELD_PATH}${query}`)
+      .set("Host", world.tenant.hostname)
+      .set(originHeader);
+
+  /** A held refund (hold open, event delivered) of `world`. */
+  async function heldRoti(world: World) {
+    const saved = w;
+    w = world;
+    try {
+      const made = await paidRoti();
+      const holdId = await openHold(made.intentId, BIG_HOLD);
+      await deliver(made.event);
+      return { ...made, holdId };
+    } finally {
+      w = saved;
+    }
+  }
+
+  beforeAll(async () => {
+    w2 = await createWorld();
+    await prepare(w2);
+    const view = ["payment.transaction.view"];
+    finance = await user(w, view, { type: "tenant" });
+    noPermission = await user(w, [], { type: "tenant" });
+    outletOnly = await user(w, view, {
+      type: "outlet",
+      outletId: w.tenant.outletId,
+    });
+    finance2 = await user(w2, view, { type: "tenant" });
+    first = await heldRoti(w);
+    second = await heldRoti(w);
+    foreign = await heldRoti(w2);
+  }, 180_000);
+
+  it("HF-7 no session: 401; no payment.transaction.view: 403", async () => {
+    const anonymous = await agent(w.app)
+      .get(HELD_PATH)
+      .set("Host", w.tenant.hostname)
+      .set(originHeader);
+    expect(anonymous.status).toBe(401);
+    expect((await get(noPermission, w)).status).toBe(403);
+  });
+
+  it("HF-8 outlet-only access: 403 without outletId or for another outlet, 200 for its own", async () => {
+    expect((await get(outletOnly, w)).status).toBe(403);
+    expect(
+      (await get(outletOnly, w, `?outletId=${w.ids.otherOutlet}`)).status,
+    ).toBe(403);
+    const own = await get(outletOnly, w, `?outletId=${w.tenant.outletId}`);
+    expect(own.status, JSON.stringify(own.body)).toBe(200);
+    const ids = own.body.data.map(
+      (row: { orderIssueId: string }) => row.orderIssueId,
+    );
+    expect(ids).toContain(first.issueId);
+  });
+
+  it("HF-9 another tenant's rows never show, whoever asks", async () => {
+    const mine = await get(finance, w, "?limit=100");
+    expect(mine.status).toBe(200);
+    const mineIds = mine.body.data.map(
+      (row: { orderIssueId: string }) => row.orderIssueId,
+    );
+    expect(mineIds).toContain(first.issueId);
+    expect(mineIds).not.toContain(foreign.issueId);
+
+    const theirs = await get(finance2, w2, "?limit=100");
+    expect(theirs.status).toBe(200);
+    const theirIds = theirs.body.data.map(
+      (row: { orderIssueId: string }) => row.orderIssueId,
+    );
+    expect(theirIds).toEqual([foreign.issueId]);
+    // Asking my tenant's host with the other tenant's user gives nothing.
+    expect((await get(finance2, w)).status).not.toBe(200);
+  });
+
+  it("HF-10 a page of one continues with its cursor; a bad cursor answers 422", async () => {
+    const page1 = await get(finance, w, "?limit=1");
+    expect(page1.status).toBe(200);
+    expect(page1.body.data).toHaveLength(1);
+    expect(page1.body.meta.nextCursor).toEqual(expect.any(String));
+    const page2 = await get(
+      finance,
+      w,
+      `?limit=1&cursor=${encodeURIComponent(page1.body.meta.nextCursor)}`,
+    );
+    expect(page2.status).toBe(200);
+    expect(page2.body.data).toHaveLength(1);
+    const seen = [page1.body.data[0], page2.body.data[0]].map(
+      (row: { orderIssueId: string }) => row.orderIssueId,
+    );
+    expect(new Set(seen)).toEqual(new Set([first.issueId, second.issueId]));
+
+    for (const cursor of [
+      "not-a-cursor",
+      encodeCursor(["not-a-date", randomUUID()]),
+      encodeCursor(["2026-12-02T00:00:00.000Z", "not-a-uuid"]),
+      encodeCursor(["2026-12-02T00:00:00.000Z"]),
+    ])
+      expect(
+        (await get(finance, w, `?cursor=${encodeURIComponent(cursor)}`)).status,
+        cursor,
+      ).toBe(422);
+  });
+
+  it("HF-11 the old follow-up list also answers 422 for a bad cursor", async () => {
+    const response = await finance.client
+      .get(
+        `/api/payments/admin/refunds/follow-ups?cursor=${encodeURIComponent(
+          encodeCursor(["not-a-date", "not-a-uuid"]),
+        )}`,
+      )
+      .set("Host", w.tenant.hostname)
+      .set(originHeader);
+    expect(response.status).toBe(422);
+  });
+
+  it("HF-12 the sweep runs at most once in 5 minutes per tenant", async () => {
+    __resetHeldSweepThrottleForTest();
+    __resetHeldReplayCursorsForTest();
+    const context = tenantScope(w.tenant.tenantId);
+    const ran = await runHeldRecoveryRefundSweep(context);
+    expect(ran.throttled).toBe(false);
+
+    // A hold closed long ago and never replayed, after the first tick.
+    const made = await heldRoti(w);
+    await closeHoldQuietly(made.holdId);
+
+    const skipped = await runHeldRecoveryRefundSweep(context);
+    expect(skipped).toMatchObject({ throttled: true, issues: 0, replayed: 0 });
+    expect(
+      await eventsOf(made.issueId),
+      "throttled: nothing replayed",
+    ).toHaveLength(1);
+
+    __resetHeldSweepThrottleForTest();
+    const again = await runHeldRecoveryRefundSweep(context);
+    expect(again.throttled).toBe(false);
+    expect(await eventsOf(made.issueId)).toHaveLength(2);
   });
 });
