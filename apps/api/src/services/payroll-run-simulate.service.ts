@@ -836,8 +836,15 @@ export async function simulatePayrollRunInTransaction(
     // Same for service charge (legend-uqa8l): only a pool share may be a
     // service charge line. A component of that category on the employee would
     // pay beside the pool share, so the run is refused instead.
-    if (gross.lines.some((l) => l.category === "service_charge"))
-      throw simulateUnsupported();
+    const manualServiceCharge = gross.lines.find(
+      (l) => l.category === "service_charge",
+    );
+    if (manualServiceCharge)
+      throw new HttpError(
+        422,
+        "PAYROLL_SERVICE_CHARGE_MANUAL_COMPONENT",
+        `Komponen service charge "${manualServiceCharge.name}" (${manualServiceCharge.componentCode}) terpasang manual pada karyawan ${member.fullName} (${member.employeeNo}). Service charge hanya dibayar dari pembagian pool: lepas komponen itu dari karyawan, lalu simulasikan ulang.`,
+      );
     const shareLines = sharesOf(member.id).map((share) =>
       serviceChargeLine(share, serviceChargeComponent),
     );
