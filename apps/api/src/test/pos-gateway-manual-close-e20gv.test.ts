@@ -1080,3 +1080,30 @@ describe("legend-e20gv closes and people's refunds on one intent (K2)", () => {
     expect(Number(rows[0]!.out)).toBeLessThanOrEqual(200_000);
   });
 });
+
+describe("legend-e20gv room of the intent (strengthener)", () => {
+  it("an approval is 409 when the intent has no room left for it (cap less reserved), and stays proposed", async () => {
+    const { sale, posRefundId } = await failedRequest(40_000);
+    const closeId = (
+      (await propose(staff.client, posRefundId, sale.intentId, 40_000)).body
+        .data as Close
+    ).id;
+    // Another system refund meanwhile reserved the intent's room (it covers
+    // no POS refund part, so the part stays owed).
+    await handRefund(sale.intentId, 70_000, "pending", "system:test");
+    expect(await owedOf(posRefundId)).toEqual([
+      expect.objectContaining({ owedIdr: 40_000 }),
+    ]);
+    const res = await approve(finance, closeId);
+    expect(res.status).toBe(409);
+    expect(res.body.error?.code ?? res.body.code).toBe(
+      "POS_GATEWAY_CLOSE_NO_ROOM",
+    );
+    const { rows } = await owner.query<{ status: string }>(
+      "SELECT status FROM pos_gateway_manual_closes WHERE id = $1",
+      [closeId],
+    );
+    expect(rows[0]?.status).toBe("proposed");
+    expect(await eventsOf(closeId)).toEqual([]);
+  });
+});

@@ -43,7 +43,7 @@ import { HttpError } from "../lib/http-error.ts";
 import { backingStateOf } from "./accounting-auto-journal-guards.ts";
 import { recordAudit } from "./core-audit.ts";
 import { idempotentPaymentAdminWrite } from "./payment-admin-idempotency.ts";
-import { authorize } from "./payment-admin.service.ts";
+import { authorize, refundableBalance } from "./payment-admin.service.ts";
 import { assertNotProviderRefunded } from "./payment-provider-refunded-guard.ts";
 import { appendPaymentEvent } from "./payment-support.ts";
 import type { Tx } from "./permission-resolver.ts";
@@ -357,6 +357,29 @@ export async function approvePosGatewayManualClose(
             "FINANCE_CONFIRMATION_REQUIRED",
             "A cap shortfall can only be marked as paid back after finance confirms the guest was not paid.",
           );
+        // A failed request can have lost its room meanwhile (other refunds
+        // reserved it, the sale holds it): what finance marks as paid back
+        // must still fit in `cap - reserved`, taken before this close counts.
+        // A cap shortfall already is the missing room, finance confirmed it.
+        if (row.paymentIntentId !== null && part.reason !== "cap_shortfall") {
+          const [intent] = await tx
+            .select()
+            .from(paymentIntents)
+            .where(
+              and(
+                eq(paymentIntents.tenantId, tenantId),
+                eq(paymentIntents.id, row.paymentIntentId),
+              ),
+            );
+          if (!intent) throw notFound();
+          const { cap, reserved } = await refundableBalance(tx, intent);
+          const room = cap > reserved ? cap - reserved : 0n;
+          if (BigInt(row.amountIdr) > room)
+            throw conflict(
+              "POS_GATEWAY_CLOSE_NO_ROOM",
+              `This payment has only ${room} IDR left to give back.`,
+            );
+        }
         const debitAccount = await debitAccountOf(
           tx,
           tenantId,
