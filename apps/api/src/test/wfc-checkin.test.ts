@@ -17,6 +17,11 @@ import {
   expect,
   it,
 } from "vitest";
+import { outletIdSchema, tenantIdSchema } from "@starter/shared/core";
+import {
+  establishScopedTenantContext,
+  establishTenantContext,
+} from "@starter/shared/core/server";
 import { env } from "../config/env.ts";
 import { memberTenantContext, type MemberScope } from "../db/member-scope.ts";
 import {
@@ -174,6 +179,42 @@ async function seedActor(
     [tenantId, userId, roleId],
   );
   return userId;
+}
+
+/** Front-desk staff whose role is assigned to one outlet only, with a context limited to it. */
+async function seedOutletStaff(tenantId: string, outletId: string) {
+  const userId = randomUUID();
+  const roleId = randomUUID();
+  await owner.query(
+    'INSERT INTO "user" (id, name, email) VALUES ($1, $2, $3)',
+    [userId, "WFC outlet staff", `${userId}@example.com`],
+  );
+  await owner.query(
+    `INSERT INTO roles (id, tenant_id, name, is_template, permissions, allowed_scope_types)
+     VALUES ($1, $2, $3, false, $4, '["outlet"]')`,
+    [
+      roleId,
+      tenantId,
+      `WFC outlet ${roleId.slice(0, 8)}`,
+      JSON.stringify(["facility.booth.operate"]),
+    ],
+  );
+  await owner.query(
+    `INSERT INTO role_assignments (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+     VALUES ($1, $2, $3, 'outlet', $4, now() - interval '1 minute', $2)`,
+    [tenantId, userId, roleId, outletId],
+  );
+  return {
+    userId,
+    context: establishScopedTenantContext(
+      establishTenantContext({
+        tenantId: tenantIdSchema.parse(tenantId),
+        brandId: null,
+        source: "session",
+      }),
+      { kind: "outlets", outletIds: [outletIdSchema.parse(outletId)] },
+    ),
+  };
 }
 
 const SETTINGS = {
@@ -731,5 +772,109 @@ describe("no-show release", () => {
     const row = await rowOf(s.world, claim.id);
     expect(["checked_in", "no_show"]).toContain(row.status);
     expect(row).toMatchObject({ paid_idr: String(PRICE), refunded_idr: "0" });
+  });
+});
+
+// ---- outlet scope and the database clock ----------------------------------------
+
+describe("outlet scope", () => {
+  it("staff of outlet B cannot list, check in or release a claim of outlet A; staff of A can", async () => {
+    const s = await shop();
+    const claim = await paidClaim(s);
+    const other = await seedOutletStaff(s.world.tenantId, s.world.outletB);
+    const own = await seedOutletStaff(s.world.tenantId, s.world.outletA);
+    const denied = (status: number | undefined) =>
+      expect([403, 404]).toContain(status);
+    denied(
+      (
+        await failure(
+          listTodayWfcClaims(
+            other.context,
+            other.userId,
+            { outletId: s.world.outletA },
+            atMinute(-60),
+          ),
+        )
+      ).status,
+    );
+    denied(
+      (
+        await failure(
+          checkInWfcClaim(
+            other.context,
+            other.userId,
+            { claimId: claim.id },
+            atMinute(5),
+          ),
+        )
+      ).status,
+    );
+    denied(
+      (
+        await failure(
+          releaseNoShowWfcClaim(
+            other.context,
+            other.userId,
+            { claimId: claim.id },
+            atMinute(45),
+          ),
+        )
+      ).status,
+    );
+    expect(await rowOf(s.world, claim.id)).toMatchObject({
+      status: "confirmed",
+      paid_idr: String(PRICE),
+    });
+    const list = await listTodayWfcClaims(
+      own.context,
+      own.userId,
+      { outletId: s.world.outletA },
+      atMinute(-60),
+    );
+    expect(list.map((row) => row.id)).toEqual([claim.id]);
+    expect(
+      (
+        await checkInWfcClaim(
+          own.context,
+          own.userId,
+          { claimId: claim.id },
+          atMinute(5),
+        )
+      ).status,
+    ).toBe("checked_in");
+    const second = await paidClaim(s);
+    expect(
+      (
+        await releaseNoShowWfcClaim(
+          own.context,
+          own.userId,
+          { claimId: second.id },
+          atMinute(45),
+        )
+      ).status,
+    ).toBe("no_show");
+  });
+});
+
+describe("the clock", () => {
+  it("without an injected instant the database clock decides: tomorrow's slot is not open yet", async () => {
+    const s = await shop();
+    const claim = await paidClaim(s);
+    expect(
+      await failure(
+        checkInWfcClaim(s.world.context, s.actor, { claimId: claim.id }),
+      ),
+    ).toMatchObject({ status: 409, code: "WFC_OUTSIDE_SLOT" });
+    expect(
+      await failure(
+        releaseNoShowWfcClaim(s.world.context, s.actor, { claimId: claim.id }),
+      ),
+    ).toMatchObject({ status: 409, code: "WFC_TOO_EARLY" });
+    expect(
+      await listTodayWfcClaims(s.world.context, s.actor, {
+        outletId: s.world.outletA,
+      }),
+    ).toEqual([]);
+    expect((await rowOf(s.world, claim.id)).status).toBe("confirmed");
   });
 });

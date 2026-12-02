@@ -44,11 +44,16 @@ import {
   OPERATE_PERMISSION,
   type Tx,
 } from "./facility-shared.ts";
+import { readDbClock } from "./access.service.ts";
 import { wfcBusinessDate } from "./wfc-settings.ts";
 import { lockWfcClaim, type WfcClaimRow } from "./wfc-claim-lock.ts";
 import { wfcEdgeProcess } from "./wfc-sale.service.ts";
 
 const MINUTE = 60_000;
+
+/** The clock of these changes: the database's, unless a test injects an instant. */
+const clockOf = async (tx: Tx, at: Date | undefined): Promise<Date> =>
+  at ?? (await readDbClock(tx));
 
 /** An unknown field or malformed value is a 400, never silently used or dropped. */
 function parseInput<Schema extends z.ZodType>(
@@ -183,12 +188,13 @@ export async function listTodayWfcClaims(
   context: ScopedTenantContext,
   actorUserId: string,
   input: ListWfcTodayInput,
-  now = new Date(),
+  at?: Date,
 ): Promise<WfcCheckinClaim[]> {
   const actor = userIdSchema.parse(actorUserId);
   const parsed = parseInput(listWfcTodayQuerySchema, input);
   assertCloud();
   return withTenant(db, context, async (tx) => {
+    const now = await clockOf(tx, at);
     await assertFacilityPermission(
       tx,
       context,
@@ -216,13 +222,15 @@ export async function checkInWfcClaim(
   context: ScopedTenantContext,
   actorUserId: string,
   input: unknown,
-  now = new Date(),
+  at?: Date,
 ): Promise<WfcCheckinClaim> {
   const actor = userIdSchema.parse(actorUserId);
   const { claimId } = parseInput(wfcClaimParamsSchema, input);
   assertCloud();
   return withTenant(db, context, async (tx) => {
     const claim = await lockOperableClaim(tx, context, actor, claimId);
+    // After the lock, so a caller that waited on it acts at the later instant.
+    const now = await clockOf(tx, at);
     if (claim.status === "checked_in") return loadView(tx, context, claim.id);
     if (claim.status !== "confirmed") throw notChangeable(claim);
     if (now < claim.startsAt || now >= claim.endsAt)
@@ -264,13 +272,15 @@ export async function releaseNoShowWfcClaim(
   context: ScopedTenantContext,
   actorUserId: string,
   input: unknown,
-  now = new Date(),
+  at?: Date,
 ): Promise<WfcCheckinClaim> {
   const actor = userIdSchema.parse(actorUserId);
   const { claimId } = parseInput(wfcClaimParamsSchema, input);
   assertCloud();
   return withTenant(db, context, async (tx) => {
     const claim = await lockOperableClaim(tx, context, actor, claimId);
+    // After the lock, so a caller that waited on it acts at the later instant.
+    const now = await clockOf(tx, at);
     if (claim.status === "no_show") return loadView(tx, context, claim.id);
     if (claim.status !== "confirmed") throw notChangeable(claim);
     const view = await loadView(tx, context, claim.id);
