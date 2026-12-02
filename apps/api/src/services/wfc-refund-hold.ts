@@ -19,21 +19,6 @@ import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-forei
 /** Statuses in which a claim keeps the money it was paid. */
 const HOLDING_STATUSES = sql`('confirmed', 'checked_in', 'completed', 'no_show')`;
 
-/** Does the intent's payment link fund a WFC seat claim? */
-export async function isWfcPassIntent(
-  tx: Tx,
-  intent: { tenantId: string; paymentLinkId: string | null },
-): Promise<boolean> {
-  if (intent.paymentLinkId === null) return false;
-  const result = await tx.execute(sql`
-    SELECT 1 FROM wfc_seat_reservations
-     WHERE tenant_id = ${intent.tenantId}
-       AND payment_link_id = ${intent.paymentLinkId}::uuid
-     LIMIT 1
-  `);
-  return result.rows.length > 0;
-}
-
 /** Money of the intent's link a claim still holds (0 when none). */
 export async function wfcPassInUseOfIntent(
   tx: Tx,

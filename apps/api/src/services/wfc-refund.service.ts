@@ -79,6 +79,9 @@ const CHECK_VIOLATION = "23514";
 const conflict = (code: string, message: string) =>
   new HttpError(409, code, message);
 
+const claimStarted = () =>
+  conflict("WFC_CLAIM_STARTED", "Pass yang sudah mulai tidak bisa dibatalkan.");
+
 function assertCloud(): void {
   if (wfcEdgeProcess())
     throw new HttpError(
@@ -176,20 +179,23 @@ async function cancelLocked(
       "Pass yang sudah dipakai atau terlewat tidak bisa dibatalkan.",
     );
   const startsIn = claim.startsAt.getTime() - now.getTime();
-  if (startsIn <= 0)
-    throw conflict(
-      "WFC_CLAIM_STARTED",
-      "Pass yang sudah mulai tidak bisa dibatalkan.",
-    );
+  if (startsIn <= 0) throw claimStarted();
   if (source === "member" && startsIn < WFC_MEMBER_REFUND_WINDOW_MS)
     throw conflict(
       "WFC_CANCEL_TOO_LATE",
       "Pembatalan dengan refund hanya sampai 24 jam sebelum mulai.",
     );
-  const cancelled = await setClaim(tx, context, claim.id, {
-    status: "cancelled",
-    updatedAt: now,
-  });
+  let cancelled: WfcClaimRow;
+  try {
+    cancelled = await setClaim(tx, context, claim.id, {
+      status: "cancelled",
+      updatedAt: now,
+    });
+  } catch (error) {
+    // The guard judges the start by the database clock (W3 review P3).
+    if (pgErrorCode(error) === CHECK_VIOLATION) throw claimStarted();
+    throw error;
+  }
   const refundIds = await fileCancelRefund(tx, context, cancelled, now);
   await auditFacility(tx, context, actorUserId, now, {
     action: "wfc.claim_cancelled",
@@ -260,14 +266,33 @@ export async function cancelWfcClaimByOutlet(
   if (!parsed.success)
     throw new HttpError(400, "VALIDATION_FAILED", "Input tidak valid.");
   return withTenant(db, context, async (tx) => {
+    // The permission first (W3 review P3): a claim of an outlet the caller
+    // may not manage answers the same 404 as a missing one.
+    const [seen] = await tx
+      .select({ outletId: wfcSeatReservations.outletId })
+      .from(wfcSeatReservations)
+      .where(
+        and(
+          eq(wfcSeatReservations.tenantId, context.tenant.tenantId),
+          eq(wfcSeatReservations.id, parsed.data.claimId),
+        ),
+      )
+      .limit(1);
+    if (!seen) throw notFound("Pesanan kursi");
+    try {
+      await assertFacilityPermission(
+        tx,
+        context,
+        actor,
+        CONFIG_PERMISSION,
+        seen.outletId,
+      );
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403)
+        throw notFound("Pesanan kursi");
+      throw error;
+    }
     const claim = await lockWfcClaim(tx, context, parsed.data.claimId);
-    await assertFacilityPermission(
-      tx,
-      context,
-      actor,
-      CONFIG_PERMISSION,
-      claim.outletId,
-    );
     await cancelLocked(
       tx,
       context,

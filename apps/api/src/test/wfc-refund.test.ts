@@ -146,6 +146,7 @@ const inDays = (days: number, time: string) =>
 async function seedActor(
   tenantId: string,
   permissions: string[],
+  outletId: string | null = null,
 ): Promise<string> {
   const userId = randomUUID();
   const roleId = randomUUID();
@@ -155,7 +156,7 @@ async function seedActor(
   );
   await owner.query(
     `INSERT INTO roles (id, tenant_id, name, is_template, permissions, allowed_scope_types)
-     VALUES ($1, $2, $3, false, $4, '["tenant"]')`,
+     VALUES ($1, $2, $3, false, $4, '["tenant", "outlet"]')`,
     [
       roleId,
       tenantId,
@@ -164,9 +165,9 @@ async function seedActor(
     ],
   );
   await owner.query(
-    `INSERT INTO role_assignments (tenant_id, user_id, role_id, scope_type, valid_from, assigned_by)
-     VALUES ($1, $2, $3, 'tenant', now() - interval '1 minute', $2)`,
-    [tenantId, userId, roleId],
+    `INSERT INTO role_assignments (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+     VALUES ($1, $2, $3, $4, $5, now() - interval '1 minute', $2)`,
+    [tenantId, userId, roleId, outletId ? "outlet" : "tenant", outletId],
   );
   return userId;
 }
@@ -650,7 +651,7 @@ describe("outlet cancel", () => {
           reason: "Uji",
         }),
       ),
-    ).toMatchObject({ status: 403 });
+    ).toMatchObject({ status: 404 });
     expect(
       await failure(
         cancelWfcClaimByOutlet(
@@ -857,5 +858,70 @@ describe("Finance and the rest of a cancelled pass", () => {
       await failure(manualRefund(s, await financeOf(s), h.intentId, 1)),
     ).toMatchObject({ status: 409, code: "REFUND_WFC_PASS" });
     expect(total(await refundsOf(s, h.linkId))).toBe(PRICE);
+  });
+});
+
+// ---- architect review P3 ------------------------------------------------------
+
+describe("outlet cancel reveals nothing and maps the start guard", () => {
+  it("a manager of another outlet gets the same 404 as for a missing claim", async () => {
+    const s = await shop();
+    const h = await confirmed(s);
+    const elsewhere = await seedActor(
+      s.world.tenantId,
+      ["facility.config.manage"],
+      s.world.outletB,
+    );
+    const asked = (claimId: string) =>
+      failure(
+        cancelWfcClaimByOutlet(s.world.context, elsewhere, {
+          claimId,
+          reason: "Uji",
+        }),
+      );
+    const missing = await asked(randomUUID());
+    expect(missing).toMatchObject({ status: 404 });
+    expect(await asked(h.claimId)).toEqual(missing);
+    expect(await claimOf(s, h.claimId)).toMatchObject({ status: "confirmed" });
+    expect(await refundsOf(s, h.linkId)).toEqual([]);
+  });
+
+  it("a slot the database clock says has started is a 409, not a 500", async () => {
+    const s = await shop();
+    const h = await confirmed(s);
+    // The slot began a minute ago by the database clock (fixture: no guard).
+    const client = await owner.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL session_replication_role = replica");
+      await client.query(
+        `UPDATE wfc_seat_reservations
+            SET slot = tstzrange(now() - interval '1 minute', now() + interval '59 minutes', '[)')
+          WHERE id = $1`,
+        [h.claimId],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    const appClock = new Date(Date.now() - 2 * WFC_MEMBER_REFUND_WINDOW_MS);
+    expect(
+      await failure(
+        cancelWfcClaimByOutlet(
+          s.world.context,
+          s.actor,
+          { claimId: h.claimId, reason: "Uji" },
+          appClock,
+        ),
+      ),
+    ).toEqual({ status: 409, code: "WFC_CLAIM_STARTED" });
+    expect(
+      await failure(cancelMyWfcClaim(h.scope, h.claimId, appClock)),
+    ).toEqual({ status: 409, code: "WFC_CLAIM_STARTED" });
+    expect(await claimOf(s, h.claimId)).toMatchObject({ status: "confirmed" });
+    expect(await refundsOf(s, h.linkId)).toEqual([]);
   });
 });
