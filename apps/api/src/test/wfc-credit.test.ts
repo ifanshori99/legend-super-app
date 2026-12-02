@@ -953,10 +953,10 @@ describe("a void by route after credit", () => {
   });
 });
 
-/** A completed POS sale paid with credit (20 000) and the rest in cash. */
-async function creditAndCashSale() {
+/** A completed POS sale paid with credit (20 000 by default) and the rest in cash. */
+async function creditAndCashSale(creditIdr = 20_000, creditOnly = false) {
   const member = await seedMember(world.tenant.tenantId);
-  const claim = await seedClaim(member, { creditIdr: 20_000 });
+  const claim = await seedClaim(member, { creditIdr });
   const order = await newOrder(member, [[world.kopi, 2]]);
   const paidWithCredit = await credit(order);
   expect(paidWithCredit.status).toBe(201);
@@ -983,6 +983,13 @@ async function creditAndCashSale() {
       receivedIdr: 60_000,
     });
   expect(cash.status, JSON.stringify(cash.body)).toBe(201);
+  // Credit only: the cash tender is relabelled before the bill is final.
+  if (creditOnly)
+    await owner.query(
+      `UPDATE pos_order_tenders SET method = 'wfc_credit', received_idr = NULL, change_idr = NULL
+        WHERE tenant_id = $1 AND order_id = $2 AND method = 'cash'`,
+      [world.tenant.tenantId, ulidToUuid(order.id)],
+    );
   const completed = await world.client
     .post(
       `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/complete`,
@@ -997,31 +1004,173 @@ async function creditAndCashSale() {
   return { claim, order, member };
 }
 
-describe("refund of a sale paid with credit", () => {
-  it("is refused, so the credit never becomes money", async () => {
-    const { claim, order } = await creditAndCashSale();
-    const refund = await refundPosOrder(
-      scopedContext(),
-      {
-        userId: userIdSchema.parse(world.cashierId),
-        deviceId: null,
-        expectedVersion: null,
+/** A completed sale paid 35 000 with credit and 20 000 in cash (bill 55 000). */
+const creditAndTwentyThousandCash = () => creditAndCashSale(35_000);
+
+let refundSupervisor: { userId: string } | null = null;
+
+/** A supervisor with a PIN who may approve refunds (created once). */
+async function supervisorForRefunds() {
+  if (refundSupervisor) return refundSupervisor;
+  const roleId = randomUUID();
+  await owner.query(
+    `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, mfa_required, allowed_scope_types)
+     VALUES ($1, $2, 'Supervisor Refund Kredit', true, 'supervisor', $3, false, '["tenant"]')`,
+    [
+      roleId,
+      world.tenant.tenantId,
+      JSON.stringify(["order.view", "pos.void.approve", "pos.refund.approve"]),
+    ],
+  );
+  const boss = agent(app);
+  await signUp(boss, "Supervisor Refund Kredit");
+  const userId = (await boss.get("/api/auth/get-session")).body.user
+    .id as string;
+  await owner.query(
+    `INSERT INTO role_assignments
+       (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+     VALUES ($1, $2, $3, 'tenant', NULL, now() - interval '1 minute', $2)`,
+    [world.tenant.tenantId, userId, roleId],
+  );
+  await setStaffPin(
+    establishTenantContext({
+      tenantId: tenantIdSchema.parse(world.tenant.tenantId),
+      brandId: null,
+      source: "session",
+    }),
+    userId,
+    { outletId: world.tenant.outletId, userId },
+    { pin: "582914" },
+  );
+  refundSupervisor = { userId };
+  return refundSupervisor;
+}
+
+/** A cashier refund by amount, approved by the supervisor's PIN. */
+async function refundBy(
+  order: CreatedOrder,
+  amountIdr: number,
+  key: string = randomUUID(),
+) {
+  const boss = await supervisorForRefunds();
+  const { override } = await createPosOverride(
+    establishTenantContext({
+      tenantId: tenantIdSchema.parse(world.tenant.tenantId),
+      brandId: null,
+      source: "session",
+    }),
+    userIdSchema.parse(world.cashierId),
+    {
+      outletId: order.outletId,
+      action: "refund",
+      valueIdr: amountIdr,
+      reason: "Pelanggan salah pesan",
+      objectType: "order",
+      objectId: order.id,
+      approval: {
+        method: "supervisor_pin",
+        approverUserId: userIdSchema.parse(boss.userId),
+        pin: "582914",
       },
-      outletIdSchema.parse(world.tenant.outletId),
-      order.id,
-      {
-        idempotencyKey: randomUUID(),
-        amountIdr: 10_000,
-        reason: "quality_complaint",
-        reasonNote: "Refund atas penjualan berkredit",
-      } as Parameters<typeof refundPosOrder>[4],
-    ).then(
-      () => null,
-      (error: unknown) => error as { status?: number; code?: string },
-    );
-    expect(refund?.code).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
-    expect(refund?.status).toBe(409);
-    // The credit stays spent.
+    } as Parameters<typeof createPosOverride>[2],
+    { idempotencyKey: randomUUID() },
+  );
+  return refundPosOrder(
+    scopedContext(),
+    {
+      userId: userIdSchema.parse(world.cashierId),
+      deviceId: DEVICE_ID as never,
+      expectedVersion: null,
+    },
+    outletIdSchema.parse(order.outletId),
+    order.id,
+    {
+      idempotencyKey: key,
+      amountIdr,
+      reason: "customer_cancelled",
+      reasonNote: "Refund atas penjualan berkredit",
+      approvedBy: boss.userId,
+      overrideId: override.id,
+    } as Parameters<typeof refundPosOrder>[4],
+  ).then(
+    (refund) => ({ refund, error: null }),
+    (error: unknown) => ({
+      refund: null,
+      error: error as { status?: number; code?: string },
+    }),
+  );
+}
+
+async function refundEvents(order: CreatedOrder) {
+  return (
+    await owner.query<{ payload: Record<string, number> }>(
+      `SELECT event->'payload' AS payload FROM domain_event_outbox
+        WHERE tenant_id = $1 AND event->>'name' = 'order.refunded'
+          AND event->'payload'->>'orderId' = $2`,
+      [world.tenant.tenantId, order.id],
+    )
+  ).rows.map((row) => row.payload);
+}
+
+describe("refund of a sale paid with credit", () => {
+  it("refunds up to the cash part and never pays the credit back", async () => {
+    const { claim, order } = await creditAndTwentyThousandCash();
+    const over = await refundBy(order, 20_001);
+    expect(over.error?.code).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(over.error?.status).toBe(409);
+    expect(await refundEvents(order)).toHaveLength(0);
+
+    const exact = await refundBy(order, 20_000);
+    expect(exact.error, JSON.stringify(exact.error)).toBeNull();
+    expect(exact.refund?.amountIdr).toBe(20_000);
+    // The credit stays spent; the event carries cash only, balanced.
+    expect(await balance(claim)).toBe(0);
+    const events = await refundEvents(order);
+    expect(events).toHaveLength(1);
+    const event = events[0]!;
+    expect(event.refundCashIdr).toBe(20_000);
+    expect(event.refundWfcCreditIdr).toBe(0);
+    expect(
+      event.grossSalesIdr! -
+        event.discountIdr! +
+        event.serviceChargeIdr! +
+        event.pbjtIdr!,
+    ).toBe(20_000);
+    // Nothing is left to refund.
+    const more = await refundBy(order, 1);
+    expect(more.error?.code).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+  });
+
+  it("holds two refunds together to the cash part", async () => {
+    const { order } = await creditAndTwentyThousandCash();
+    expect((await refundBy(order, 10_000)).error).toBeNull();
+    const second = await refundBy(order, 10_001);
+    expect(second.error?.code).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(second.error?.status).toBe(409);
+    expect((await refundBy(order, 10_000)).error).toBeNull();
+    expect(
+      (await refundEvents(order)).reduce(
+        (sum, event) => sum + event.refundCashIdr!,
+        0,
+      ),
+    ).toBe(20_000);
+  });
+
+  it("replaying the same refund key does not refund twice", async () => {
+    const { order } = await creditAndTwentyThousandCash();
+    const key = randomUUID();
+    const first = await refundBy(order, 20_000, key);
+    expect(first.error).toBeNull();
+    const replay = await refundBy(order, 20_000, key);
+    expect(replay.error?.code).not.toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(await refundEvents(order)).toHaveLength(1);
+  });
+
+  it("refuses a sale paid with credit only", async () => {
+    const { claim, order } = await creditAndCashSale(20_000, true);
+    const refund = await refundBy(order, 10_000);
+    expect(refund.error?.code).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(refund.error?.status).toBe(409);
     expect(await balance(claim)).toBe(0);
   });
 });
