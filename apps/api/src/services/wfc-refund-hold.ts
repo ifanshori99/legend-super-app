@@ -93,3 +93,53 @@ export async function wfcPassRefundRoom(
   const room = BigInt(String(row.room));
   return room > 0n ? room : 0n;
 }
+
+/**
+ * Whether money left a monthly pass's link (W4 review P2, CTO 2 Dec): a refund
+ * of ours that did not fail (not of a parked fund) or any refund the provider
+ * made on its own. Such a pass is frozen: no visit is booked (the claim guard
+ * has the last word) and none is checked in; a no-show is still recorded.
+ */
+export async function wfcPassLinkRefunded(
+  tx: Tx,
+  tenantId: string,
+  linkId: string,
+): Promise<boolean> {
+  const result = await tx.execute(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM payment_intents i
+       WHERE i.tenant_id = ${tenantId}
+         AND i.payment_link_id = ${linkId}::uuid
+         AND (EXISTS (SELECT 1 FROM payment_refunds r
+                       WHERE r.tenant_id = i.tenant_id
+                         AND r.payment_intent_id = i.id
+                         AND r.status <> 'failed'
+                         AND r.unallocated_fund_id IS NULL)
+              OR EXISTS (SELECT 1 FROM payment_provider_refunds p
+                          WHERE p.tenant_id = i.tenant_id
+                            AND p.payment_intent_id = i.id))
+    ) AS refunded
+  `);
+  return result.rows[0]?.refunded === true;
+}
+
+/**
+ * Whether the monthly pass a visit belongs to is frozen (see above); false for
+ * a claim that is not a monthly visit.
+ */
+export async function wfcVisitPassFrozen(
+  tx: Tx,
+  tenantId: string,
+  membershipId: string | null,
+): Promise<boolean> {
+  if (membershipId === null) return false;
+  const result = await tx.execute(sql`
+    SELECT payment_link_id::text AS link
+      FROM wfc_memberships
+     WHERE tenant_id = ${tenantId} AND id = ${membershipId}::uuid
+  `);
+  const link = result.rows[0]?.link;
+  // A visit of a pass without a link cannot exist (guard); refuse it anyway.
+  if (typeof link !== "string") return true;
+  return wfcPassLinkRefunded(tx, tenantId, link);
+}

@@ -47,6 +47,7 @@ import {
 import { readDbClock } from "./access.service.ts";
 import { wfcBusinessDate } from "./wfc-settings.ts";
 import { lockWfcClaim, type WfcClaimRow } from "./wfc-claim-lock.ts";
+import { wfcVisitPassFrozen } from "./wfc-refund-hold.ts";
 import { wfcEdgeProcess } from "./wfc-sale.service.ts";
 
 const MINUTE = 60_000;
@@ -233,6 +234,16 @@ export async function checkInWfcClaim(
     const now = await clockOf(tx, at);
     if (claim.status === "checked_in") return loadView(tx, context, claim.id);
     if (claim.status !== "confirmed") throw notChangeable(claim);
+    // W4 (CTO 2 Dec): a visit of a monthly pass whose money left its link is
+    // not checked in; staff may still record the no-show.
+    if (
+      await wfcVisitPassFrozen(tx, context.tenant.tenantId, claim.membershipId)
+    )
+      throw new HttpError(
+        409,
+        "WFC_MEMBERSHIP_FROZEN",
+        "Pass bulanan ini dibekukan karena pembayarannya sudah dikembalikan.",
+      );
     if (now < claim.startsAt || now >= claim.endsAt)
       throw new HttpError(
         409,

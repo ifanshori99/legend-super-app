@@ -912,6 +912,33 @@ describe("a refunded pass (W4 review P2)", () => {
       expect(await visitsOf(s.world, pass.id)).toHaveLength(1);
     });
   }
+
+  it("a visit booked before the refund is not checked in; its no-show is still recorded", async () => {
+    const s = await shop();
+    const { pass, scope, intentId } = await activePass(s);
+    const startsAt = new Date(tomorrowAt("14:00"));
+    const visit = await bookWfcVisit(scope, pass.id, {
+      startsAt: startsAt.toISOString(),
+    });
+    await providerRefundOf(s, intentId, PRICE);
+    expect(
+      await failure(
+        checkInWfcClaim(
+          s.world.context,
+          s.actor,
+          { claimId: visit.id },
+          new Date(startsAt.getTime() + 5 * MINUTE),
+        ),
+      ),
+    ).toEqual({ status: 409, code: "WFC_MEMBERSHIP_FROZEN" });
+    const released = await releaseNoShowWfcClaim(
+      s.world.context,
+      s.actor,
+      { claimId: visit.id },
+      new Date(startsAt.getTime() + 60 * MINUTE),
+    );
+    expect(released.status).toBe("no_show");
+  });
 });
 
 // ---- a visit cancelled or used (W3 and W5 on a monthly visit, review P2) ----
