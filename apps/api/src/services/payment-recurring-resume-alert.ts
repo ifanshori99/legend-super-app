@@ -59,7 +59,7 @@ export async function alertResumeBillingParked(
           recordEmpty: true,
           id,
           eventName: "payment.recurring_resume_billing_parked",
-          aggregateType: "payment_recurring_subscription",
+          aggregateType: "payment",
           aggregateId: id,
           payload: { subscriptionId: input.subscriptionId },
           title: "Langganan berulang mungkin masih ditagih",

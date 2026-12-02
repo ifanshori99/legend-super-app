@@ -24,10 +24,7 @@ import {
 import type { OutletId, ScopedTenantContext } from "@starter/shared/core";
 import { createApp } from "../app";
 import { env } from "../config/env";
-import {
-  cancelSubscription,
-  resumeSubscription,
-} from "../services/payment-recurring.service";
+import { resumeSubscription } from "../services/payment-recurring.service";
 import {
   setIntegrationStatus,
   upsertIntegration,
@@ -78,39 +75,13 @@ let providerPlanIdOverride: string | null = null;
 // How the stub answers a cancel call: a 500, a 200 that still says `active`
 // (unconfirmed), or a normal 200 `cancelled`.
 let cancelMode: "ok" | "fail" | "active200" = "ok";
-// When set, the next call of that kind (pause, resume, or the reconcile read
-// `read`) is held until `releaseHeld()`; `heldSeen` resolves once the stub has
-// received it.
-let heldKind: "pause" | "resume" | "read" | null = null;
-let heldGate: Promise<void> = Promise.resolve();
-let releaseHeld: () => void = () => undefined;
-let heldSeen: Promise<void> = Promise.resolve();
-let markHeldSeen: () => void = () => undefined;
 const sockets = new Set<import("node:net").Socket>();
-const resumeCalls = () => requests.filter((r) => /\/resume$/.test(r.path));
 
 function context(): ScopedTenantContext {
   return establishScopedTenantContext(
     establishTenantContext({ tenantId, brandId: null, source: "session" }),
     { kind: "tenant" },
   );
-}
-
-function holdNext(kind: "pause" | "resume" | "read"): void {
-  heldKind = kind;
-  heldGate = new Promise<void>((resolve) => {
-    releaseHeld = resolve;
-  });
-  heldSeen = new Promise<void>((resolve) => {
-    markHeldSeen = resolve;
-  });
-}
-
-async function holdIfRequested(kind: "pause" | "resume" | "read") {
-  if (heldKind !== kind) return;
-  heldKind = null;
-  markHeldSeen();
-  await heldGate;
 }
 
 beforeAll(async () => {
@@ -128,7 +99,6 @@ beforeAll(async () => {
         if (action) {
           const kind = action[2] as "pause" | "resume" | "cancel";
           const id = decodeURIComponent(action[1]!);
-          if (kind !== "cancel") await holdIfRequested(kind);
           if (kind === "cancel" && cancelMode === "fail") {
             res.statusCode = 500;
             res.end(JSON.stringify({ error: "boom" }));
@@ -147,7 +117,6 @@ beforeAll(async () => {
         }
         const one = /subscriptions\/([^/]+)$/.exec(req.url ?? "");
         if (req.method === "GET" && one) {
-          await holdIfRequested("read");
           res.end(
             JSON.stringify({
               id: decodeURIComponent(one[1]!),
@@ -180,11 +149,16 @@ beforeAll(async () => {
     'INSERT INTO "user" (id, name, email) VALUES ($1, $2, $3)',
     [ownerUserId, "4ixab owner", `${ownerUserId}@example.com`],
   );
+  const roleId = randomUUID();
+  await owner.query(
+    `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, allowed_scope_types)
+     VALUES ($1, $2, '4ixab owner', true, 'owner', '[]', '["tenant"]')`,
+    [roleId, tenantId],
+  );
   await owner.query(
     `INSERT INTO role_assignments (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
-     SELECT $1, $2, id, 'tenant', NULL, now() - interval '1 hour', $2
-       FROM roles WHERE tenant_id = $1 AND template_key = 'owner'`,
-    [tenantId, ownerUserId],
+     VALUES ($1, $2, $3, 'tenant', NULL, now() - interval '1 hour', $2)`,
+    [tenantId, ownerUserId, roleId],
   );
   await owner.query(
     `UPDATE tenants SET feature_flags = '{"modules":[],"integrationProviders":["doit"]}' WHERE id = $1`,
@@ -213,8 +187,6 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
-  releaseHeld();
-  heldKind = null;
   flag.DOIT_RECURRING_ENABLED = wasEnabled;
   requests = [];
   cancelMode = "ok";
@@ -367,22 +339,6 @@ async function stateOf(
     [subId],
   );
   return { status: rows[0]!.status, reason: rows[0]!.reconcile_reason };
-}
-
-const swallow = (run: Promise<unknown>) =>
-  run.then(
-    () => undefined,
-    () => undefined,
-  );
-
-// Cancel fails with a 500: the row is parked as CANCEL_PENDING.
-async function parkByFailedCancel(): Promise<string> {
-  flag.DOIT_RECURRING_ENABLED = true;
-  const subId = await seedSubscription();
-  cancelMode = "fail";
-  await swallow(cancelSubscription(context(), subId, new Date()));
-  cancelMode = "ok";
-  return subId;
 }
 
 const PARKED = { status: "needs_reconcile", reason: "CANCEL_PENDING" };

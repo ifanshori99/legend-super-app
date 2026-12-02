@@ -1327,28 +1327,6 @@ async function changeSubscription(
       );
   }
 
-  // legend-4ixab: `current` was read without a lock, so a failed cancel may have
-  // parked the row since. Look again under the row lock BEFORE the call: once
-  // DOIT answers a resume it bills again. (A park that lands after this check is
-  // handled after the answer, below.)
-  if (action === "resume")
-    await withTenant(db, context, async (tx) => {
-      const [fresh] = await tx
-        .select({
-          reconcileReason: paymentRecurringSubscriptions.reconcileReason,
-        })
-        .from(paymentRecurringSubscriptions)
-        .where(
-          and(
-            eq(paymentRecurringSubscriptions.tenantId, tenantId),
-            eq(paymentRecurringSubscriptions.id, current.id),
-          ),
-        )
-        .for("update");
-      if (fresh?.reconcileReason === CANCEL_PENDING)
-        throw new CoreError("CONFLICT", CANCEL_PENDING_MESSAGE);
-    });
-
   // Only a resume can make DOIT charge again; pause and cancel must work even
   // when the integration is disabled or the provider left the tenant plan.
   const key = `${action}:${current.id}:${current.updatedAt.toISOString()}`;
@@ -1360,6 +1338,28 @@ async function changeSubscription(
       current.gatewayIntegrationId,
       action === "resume" ? "bill" : "stop",
     );
+    // legend-4ixab: `current` was read without a lock, so a failed cancel may
+    // have parked the row since. Look again under the row lock right BEFORE the
+    // call: once DOIT answers a resume it bills again. (A park that lands after
+    // this check is handled after the answer, below.)
+    if (action === "resume")
+      await withTenant(db, context, async (tx) => {
+        const [fresh] = await tx
+          .select({
+            reconcileReason: paymentRecurringSubscriptions.reconcileReason,
+          })
+          .from(paymentRecurringSubscriptions)
+          .where(
+            and(
+              eq(paymentRecurringSubscriptions.tenantId, tenantId),
+              eq(paymentRecurringSubscriptions.id, current.id),
+            ),
+          )
+          .for("update");
+        if (fresh?.reconcileReason === CANCEL_PENDING)
+          throw new CoreError("CONFLICT", CANCEL_PENDING_MESSAGE);
+      });
+
     const call =
       action === "pause"
         ? client.pauseSubscription
