@@ -1368,6 +1368,57 @@ describe("1025-B the remainder of a full refund and a refund of ours in flight",
   });
 });
 
+// legend-o5iyl (1125, rule 1119): the live-own hold of a `synthetic_full`
+// report closes as counted only when the facts on record for its refund carry
+// at least its amount. T100k, our R30k in flight: the hold is 100k; once R is
+// done the retry writes a fact of 70k (the remainder). 70k < 100k: the hold
+// stays open in full (finance decides), no fictitious fact tops it up.
+describe("1125 o5iyl a synthetic_full live-own hold with a fact below its amount stays open", () => {
+  it("o5iyl-1 T100k, R30k live then completed: the retry writes fact 70k and the hold of 100k stays open", async () => {
+    const code = await paidCode();
+    const refundId = await seedOurRefund(code, OURS, {
+      status: "approved",
+      providerRef: null,
+      attempts: 1,
+    });
+    doit.refund(code.providerRef);
+    const body = doit.eventFor(code.providerRef, "refunded");
+    await deliver(body);
+    expect(await storedStatus(body.id)).toEqual(["failed"]);
+    const holdsOf = async () =>
+      (
+        await owner.query<{ amount_idr: string; resolved_at: Date | null }>(
+          `SELECT amount_idr::text AS amount_idr, resolved_at
+             FROM refund_recon_holds
+            WHERE tenant_id = $1 AND payment_intent_id = $2`,
+          [tenantId, code.id],
+        )
+      ).rows;
+    const early = await holdsOf();
+    expect(early).toHaveLength(1);
+    expect(early[0]!.amount_idr).toBe(String(BILL_TOTAL));
+    expect(early[0]!.resolved_at).toBeNull();
+
+    await owner.query(
+      `UPDATE payment_refunds SET status = 'completed',
+              provider_ref = coalesce(provider_ref, 'rf_res_' || id::text),
+              completed_at = now()
+        WHERE id = $1`,
+      [refundId],
+    );
+    await retryStored(code, body);
+
+    const full = await fullRowOf(code);
+    expect(full, "the retry wrote the fact once").toHaveLength(1);
+    expect(full[0]!.amount_idr).toBe(BILL_TOTAL - OURS);
+    expect(await providerRows(code.id), "no fictitious fact").toHaveLength(1);
+    const after = await holdsOf();
+    expect(after, "one hold").toHaveLength(1);
+    expect(after[0]!.amount_idr, "held in full").toBe(String(BILL_TOTAL));
+    expect(after[0]!.resolved_at, "still open: 70k < 100k").toBeNull();
+  });
+});
+
 // ===========================================================================
 // Architect round 2: when the full-refund write is FORCED after the retry
 // window while our refund R is still in flight, the books may end short if R

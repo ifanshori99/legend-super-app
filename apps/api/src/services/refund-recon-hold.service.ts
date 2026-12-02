@@ -584,8 +584,10 @@ async function countHold(
     const leftNow = () =>
       transactionLeftIdr(tx, tenantId, intent, providerPaymentRef);
     let left = await leftNow();
-    if (left <= 0) return counted;
-    if (!(await rowOf("synthetic_full", named, providerPaymentRef))) {
+    if (
+      left > 0 &&
+      !(await rowOf("synthetic_full", named, providerPaymentRef))
+    ) {
       // The recorder works out the remainder itself; it needs the amount of
       // the transaction only when no evidence names it.
       const status = await record(
@@ -597,6 +599,13 @@ async function countHold(
       if (status === "retry" || status === "unbound") throw notRecorded();
       left = await leftNow();
     }
+    // legend-o5iyl (1125, rule 1119): the same rule as every other hold. The
+    // facts on record for this refund (never one made up here) carry at least
+    // the hold's amount, else 409 and the hold stays open for finance. A hold
+    // that carries our own refunds beside the remainder is not covered by the
+    // remainder alone, and a transaction our own refunds emptied has no fact
+    // at all.
+    await assertFactCovers("synthetic_full", named, providerPaymentRef);
     if (left > 0) {
       // Part of the transaction is still not accounted for (a refund of ours
       // that failed since): top it up with exactly that, keyed by the hold.
