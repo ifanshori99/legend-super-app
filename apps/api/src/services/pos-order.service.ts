@@ -152,7 +152,10 @@ import {
   restorePointsTenders,
 } from "./pos-points-restore.ts";
 import { assertNoActiveQrisHold } from "./pos-qris-hold.ts";
-import { restoreWfcCreditTenders } from "./wfc-credit.service.ts";
+import {
+  assertWfcCreditWithinCap,
+  restoreWfcCreditTenders,
+} from "./wfc-credit.service.ts";
 import { lockTableLiveState } from "./table-session.service.ts";
 import {
   evaluatePacingIfStale,
@@ -2217,6 +2220,8 @@ export async function voidPosOrderItem(
           "CONFLICT",
           "Total baru lebih kecil dari pembayaran yang sudah diterima.",
         );
+      // W11: credit never pays food and drink that is no longer there.
+      await assertWfcCreditWithinCap(tx, context.tenant.tenantId, order.id);
       await bumpPos(tx, context, pos, now);
       await appendOrderEvent(tx, context, {
         order,

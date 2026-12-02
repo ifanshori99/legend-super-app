@@ -221,6 +221,32 @@ export async function wfcFnbCapOfOrder(
   return Number(cap > net ? net : cap);
 }
 
+/**
+ * After a void of a line or a discount reprices a bill that already took
+ * credit: the credit may never exceed the food and drink share of the new
+ * bill (the cap at the tender). Throws 409 with nothing to undo, the caller's
+ * transaction rolls back. A bill with no credit is untouched.
+ */
+export async function assertWfcCreditWithinCap(
+  tx: Tx,
+  tenantId: string,
+  orderId: string,
+): Promise<void> {
+  const used = await tx.execute(sql`
+    SELECT coalesce(sum(amount_idr), 0)::text AS used
+      FROM pos_order_tenders
+     WHERE tenant_id = ${tenantId}::uuid AND order_id = ${ulidToUuid(orderId)}::uuid
+       AND method = 'wfc_credit' AND status = 'captured'
+  `);
+  const credit = asNumber(used.rows[0]?.used);
+  if (credit <= 0) return;
+  if (credit > (await wfcFnbCapOfOrder(tx, tenantId, orderId)))
+    throw refused(
+      "WFC_CREDIT_OVER_FNB",
+      "Kredit WFC pada pesanan ini melebihi porsi makanan dan minuman setelah perubahan; perubahan ditolak.",
+    );
+}
+
 const refused = (code: string, message: string) =>
   new HttpError(409, code, message);
 

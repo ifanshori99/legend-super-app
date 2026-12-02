@@ -63,6 +63,7 @@ import {
   type PosCaller,
   type TenderRow,
 } from "./pos-order-support.ts";
+import { assertWfcCreditWithinCap } from "./wfc-credit.service.ts";
 import type { Tx } from "./menu-internals.ts";
 import { assertNoActiveQrisHold } from "./pos-qris-hold.ts";
 
@@ -328,6 +329,8 @@ export async function applyPosDiscount(
       const outlet = await loadOutlet(tx, context, outletId);
       const repriced = await repriceOrder(tx, context, { order, outlet, now });
       assertNotBelowCaptured(repriced, tenders);
+      // W11: credit never pays more than the food and drink left.
+      await assertWfcCreditWithinCap(tx, context.tenant.tenantId, order.id);
       await bumpPos(tx, context, pos, now);
       await appendOrderEvent(tx, context, {
         order,

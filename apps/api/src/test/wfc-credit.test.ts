@@ -58,6 +58,7 @@ import { openPosShift } from "../services/pos-shift.service.ts";
 import {
   expireDueWfcCredits,
   grantWfcCredit,
+  assertWfcCreditWithinCap,
   restoreOneWfcCredit,
   sweepWfcCredits,
   wfcCreditBalance,
@@ -794,6 +795,35 @@ describe("giving the credit back", () => {
 });
 
 // ---- the ledger ---------------------------------------------------------------
+
+describe("credit after the bill changes", () => {
+  it("refuses a void or discount that leaves credit over the food and drink", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    await seedClaim(member, { creditIdr: 20_000 });
+    const order = await newOrder(member, [
+      [world.kopi, 1],
+      [world.merch, 1],
+    ]);
+    expect((await credit(order)).status).toBe(201);
+    const check = () =>
+      withTenant(db, scopedContext(), (tx) =>
+        assertWfcCreditWithinCap(tx, world.tenant.tenantId, order.id),
+      );
+    // As sold the credit (20 000 of a 25 000 coffee) is within the food and drink.
+    await expect(check()).resolves.toBeUndefined();
+    // A discount of 20 000 leaves 17 307 for food and drink: under the credit.
+    await asTenant(world.tenant.tenantId, (pg) =>
+      pg.query(
+        "UPDATE orders SET discount_idr = 20000, total_idr = total_idr - 20000 WHERE tenant_id = $1 AND id = $2",
+        [world.tenant.tenantId, ulidToUuid(order.id)],
+      ),
+    );
+    await expect(check()).rejects.toMatchObject({
+      status: 409,
+      code: "WFC_CREDIT_OVER_FNB",
+    });
+  });
+});
 
 /** A completed POS sale paid with credit (20 000) and the rest in cash. */
 async function creditAndCashSale() {
