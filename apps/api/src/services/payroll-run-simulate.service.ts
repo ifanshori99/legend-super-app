@@ -133,6 +133,7 @@ import {
   type PayrollRunTaxEmployee,
 } from "./payroll-run-pph21.service.ts";
 import { assertNoOverlappingRegularPayslips } from "./payroll-run-overlap.ts";
+import { assertNoDistributedServiceChargePool } from "./payroll-run-service-charge.ts";
 import { loadTaxYearPtkpStatuses } from "./payroll-ptkp-tax-year.ts";
 import {
   assertRunUnchanged,
@@ -598,6 +599,7 @@ export async function simulatePayrollRunInTransaction(
       "PAYROLL_RUN_INVALID_TRANSITION",
       "Payroll ini tidak bisa disimulasikan pada status sekarang.",
     );
+  await assertNoDistributedServiceChargePool(tx, context, runId);
   if (run.runType === "off_cycle") throw simulateUnsupported();
   const isThr = run.runType === "thr";
 
