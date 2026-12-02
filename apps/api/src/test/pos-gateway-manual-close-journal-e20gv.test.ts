@@ -440,6 +440,8 @@ type CloseSeed = {
   amountIdr: number;
   debit: "customer_deposit" | "gateway_clearing";
   status?: "approved" | "proposed" | "rejected";
+  /** legend-7hgg2: a cash close holds the shift and the cash_out that paid it. */
+  cash?: { shiftId: string; cashMovementId: string };
 };
 
 /** A close row as the service leaves it (FKs off: only the books are tested). */
@@ -452,9 +454,9 @@ async function seedClose(world: World, seed: CloseSeed): Promise<string> {
       `INSERT INTO pos_gateway_manual_closes
          (id, tenant_id, outlet_id, pos_refund_id, payment_intent_id, source, amount_idr, method,
           note, finance_confirmed, status, proposed_by, proposed_at, decided_by, decided_at,
-          reject_reason, debit_account)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'transfer', 'Transfer manual uji', false, $8,
-               'proposer-user', $9, $10, $11, $12, $13)`,
+          reject_reason, debit_account, shift_id, cash_movement_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $14, 'Pembayaran manual uji', false, $8,
+               'proposer-user', $9, $10, $11, $12, $13, $15, $16)`,
       [
         id,
         world.tenant.id,
@@ -469,6 +471,9 @@ async function seedClose(world: World, seed: CloseSeed): Promise<string> {
         status === "proposed" ? null : APPROVED,
         status === "rejected" ? "Ditolak" : null,
         status === "approved" ? seed.debit : null,
+        seed.cash ? "cash" : "transfer",
+        status === "approved" ? (seed.cash?.shiftId ?? null) : null,
+        status === "approved" ? (seed.cash?.cashMovementId ?? null) : null,
       ],
     );
   });
@@ -491,6 +496,13 @@ function manualRefunded(
       paymentIntentId: seed.intentId,
       amountIdr: seed.amountIdr,
       debitAccount: seed.debit,
+      ...(seed.cash
+        ? {
+            method: "cash",
+            shiftId: seed.cash.shiftId,
+            cashMovementId: seed.cash.cashMovementId,
+          }
+        : {}),
       approvedAt: APPROVED,
       ...override,
     },
@@ -670,5 +682,110 @@ describe("e20gv the journal of an approved manual close", () => {
     );
     expect(result.status).toBe("ignored");
     expect(await journalCount(world)).toBe(count);
+  });
+});
+
+describe("legend-7hgg2 the journal of an approved CASH manual close", () => {
+  const cashOf = (): NonNullable<CloseSeed["cash"]> => ({
+    shiftId: randomUUID(),
+    cashMovementId: randomUUID(),
+  });
+
+  it("7hgg2-j-01 Dr the POS refund account / Cr cash_on_hand (not bank), once; the till and not the bank is cleared", async () => {
+    const { world, intentId } = await worldWithReceipt();
+    const posRefundId = randomUUID();
+    await postPosRefundJournal(world, posRefundId, {
+      depositIdr: PART,
+      clearingIdr: 0,
+    });
+    const seed: CloseSeed = {
+      posRefundId,
+      intentId,
+      amountIdr: PART,
+      debit: "customer_deposit",
+      cash: cashOf(),
+    };
+    const closeId = await seedClose(world, seed);
+    const event = manualRefunded(world, closeId, seed);
+    const cashBefore = await balanceOf(world, "cash_on_hand");
+    const bankBefore = await balanceOf(world, "bank");
+    const posted = await post(world, event);
+    expect(await linesOf(world, posted.journalEntryId)).toEqual([
+      { role: "cash_on_hand", debit: 0, credit: PART },
+      { role: "customer_deposit", debit: PART, credit: 0 },
+    ]);
+    expect(await balanceOf(world, "cash_on_hand")).toBe(cashBefore - PART);
+    expect(await balanceOf(world, "bank")).toBe(bankBefore);
+    const before = await journalCount(world);
+    expect((await deliver(world.tenant, event)).status).toBe("already_posted");
+    expect(await journalCount(world)).toBe(before);
+  });
+
+  it("7hgg2-j-02 no intent: Dr gateway_clearing / Cr cash_on_hand", async () => {
+    const world = await makeWorld(await makeTenant());
+    const posRefundId = randomUUID();
+    await postPosRefundJournal(world, posRefundId, {
+      depositIdr: 0,
+      clearingIdr: PART,
+    });
+    const seed: CloseSeed = {
+      posRefundId,
+      intentId: null,
+      amountIdr: PART,
+      debit: "gateway_clearing",
+      cash: cashOf(),
+    };
+    const closeId = await seedClose(world, seed);
+    const posted = await post(world, manualRefunded(world, closeId, seed));
+    expect(await linesOf(world, posted.journalEntryId)).toEqual([
+      { role: "cash_on_hand", debit: 0, credit: PART },
+      { role: "gateway_clearing", debit: PART, credit: 0 },
+    ]);
+  });
+
+  it("7hgg2-j-03 an event that disagrees with the row (method, shift, movement) books nothing", async () => {
+    const world = await makeWorld(await makeTenant());
+    const posRefundId = randomUUID();
+    await postPosRefundJournal(world, posRefundId, {
+      depositIdr: 0,
+      clearingIdr: PART,
+    });
+    const cash = cashOf();
+    const seed: CloseSeed = {
+      posRefundId,
+      intentId: null,
+      amountIdr: PART,
+      debit: "gateway_clearing",
+      cash,
+    };
+    const closeId = await seedClose(world, seed);
+    const transferSeed: CloseSeed = { ...seed, cash: undefined };
+    const transferId = await seedClose(world, transferSeed);
+    const count = await journalCount(world);
+    for (const [id, base, override] of [
+      [closeId, seed, { method: "transfer" }],
+      [closeId, seed, { shiftId: randomUUID() }],
+      [closeId, seed, { cashMovementId: randomUUID() }],
+      [closeId, seed, { shiftId: null }],
+      // A transfer row can never be booked as cash.
+      [
+        transferId,
+        transferSeed,
+        {
+          method: "cash",
+          shiftId: cash.shiftId,
+          cashMovementId: cash.cashMovementId,
+        },
+      ],
+    ] as const) {
+      const result = await deliver(
+        world.tenant,
+        manualRefunded(world, id, base, override),
+      );
+      expect(result.status, JSON.stringify(override)).toBe("parked");
+    }
+    expect(await journalCount(world)).toBe(count);
+    await post(world, manualRefunded(world, closeId, seed));
+    expect(await journalCount(world)).toBe(count + 1);
   });
 });

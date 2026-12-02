@@ -1,0 +1,8 @@
+ALTER TABLE "pos_gateway_manual_closes" DROP CONSTRAINT "pos_gateway_manual_closes_method_check";--> statement-breakpoint
+ALTER TABLE "pos_gateway_manual_closes" ADD COLUMN "shift_id" uuid;--> statement-breakpoint
+ALTER TABLE "pos_gateway_manual_closes" ADD COLUMN "cash_movement_id" uuid;--> statement-breakpoint
+ALTER TABLE "pos_gateway_manual_closes" ADD CONSTRAINT "pos_gateway_manual_closes_shift_fk" FOREIGN KEY ("tenant_id","shift_id") REFERENCES "public"."pos_shifts"("tenant_id","id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "pos_gateway_manual_closes" ADD CONSTRAINT "pos_gateway_manual_closes_cash_movement_fk" FOREIGN KEY ("tenant_id","cash_movement_id") REFERENCES "public"."cash_movements"("tenant_id","id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "pos_gateway_manual_closes_cash_movement_once_idx" ON "pos_gateway_manual_closes" USING btree ("tenant_id","cash_movement_id") WHERE "pos_gateway_manual_closes"."cash_movement_id" IS NOT NULL;--> statement-breakpoint
+ALTER TABLE "pos_gateway_manual_closes" ADD CONSTRAINT "pos_gateway_manual_closes_cash_check" CHECK ((("pos_gateway_manual_closes"."method" = 'cash' AND "pos_gateway_manual_closes"."status" = 'approved') = ("pos_gateway_manual_closes"."cash_movement_id" IS NOT NULL)) AND ("pos_gateway_manual_closes"."cash_movement_id" IS NULL OR "pos_gateway_manual_closes"."shift_id" IS NOT NULL) AND ("pos_gateway_manual_closes"."method" = 'cash' OR "pos_gateway_manual_closes"."shift_id" IS NULL));--> statement-breakpoint
+ALTER TABLE "pos_gateway_manual_closes" ADD CONSTRAINT "pos_gateway_manual_closes_method_check" CHECK ("pos_gateway_manual_closes"."method" IN ('transfer', 'cash'));

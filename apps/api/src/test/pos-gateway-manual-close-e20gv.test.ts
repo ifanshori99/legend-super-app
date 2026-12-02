@@ -650,20 +650,24 @@ async function eventsOf(closeId: string) {
 }
 
 describe("legend-e20gv propose", () => {
-  it("refuses cash with 422 and stores nothing", async () => {
+  it("accepts cash since legend-7hgg2: stored as a cash proposal, nothing paid until an approval names a shift", async () => {
     const { posRefundId } = await noIntentRefund(25_000);
     const response = await propose(staff.client, posRefundId, null, 25_000, {
       method: "cash",
     });
-    expect(response.status).toBe(422);
-    expect(response.body.error?.code ?? response.body.code).toBe(
-      "MANUAL_CASH_NOT_SUPPORTED",
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    expect(response.body.data).toMatchObject({
+      method: "cash",
+      status: "proposed",
+      shiftId: null,
+    });
+    // No shift: the approval is refused, the proposal stays (see
+    // pos-gateway-manual-close-cash-7hgg2.test.ts for the drawer rules).
+    const refused = await approve(finance, response.body.data.id);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error?.code ?? refused.body.code).toBe(
+      "POS_GATEWAY_CLOSE_SHIFT_REQUIRED",
     );
-    const { rows } = await owner.query(
-      "SELECT 1 FROM pos_gateway_manual_closes WHERE pos_refund_id = $1",
-      [posRefundId],
-    );
-    expect(rows).toHaveLength(0);
   });
 
   it("a proposal does not close the part: it stays listed and nothing is journalled", async () => {

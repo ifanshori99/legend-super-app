@@ -433,7 +433,7 @@ export const posGatewayManualCloseViewSchema = z.strictObject({
   paymentIntentId: uuidSchema.nullable(),
   source: posGatewayRefundFollowupReasonSchema,
   amountIdr: positiveIdr,
-  method: z.literal("transfer"),
+  method: z.enum(["transfer", "cash"]),
   note: z.string().max(500),
   /** Optional proof: the transfer reference. */
   reference: z.string().max(100).nullable(),
@@ -446,6 +446,8 @@ export const posGatewayManualCloseViewSchema = z.strictObject({
   rejectReason: z.string().max(500).nullable(),
   /** The account the journal debited, set on approval. */
   debitAccount: z.enum(["customer_deposit", "gateway_clearing"]).nullable(),
+  /** The shift whose drawer paid a cash close (set on approval; null for a transfer). */
+  shiftId: uuidSchema.nullable(),
 });
 export type PosGatewayManualCloseView = z.infer<
   typeof posGatewayManualCloseViewSchema
@@ -456,7 +458,7 @@ export const proposePosGatewayManualCloseInputSchema = clientInputSchema({
   /** The intent of the owed part; null for the `no_intent` part. */
   paymentIntentId: uuidSchema.nullable(),
   amountIdr: positiveIdr,
-  /** `cash` is refused (422): a till payout needs a shift, not built yet. */
+  /** `cash` is paid from a shift drawer the approver names (legend-7hgg2). */
   method: z.enum(["transfer", "cash"]),
   note: z.string().trim().min(10).max(500),
   reference: z.string().trim().min(3).max(100).optional(),
@@ -465,6 +467,15 @@ export const proposePosGatewayManualCloseInputSchema = clientInputSchema({
 });
 export type ProposePosGatewayManualCloseInput = z.infer<
   typeof proposePosGatewayManualCloseInputSchema
+>;
+/** Approving a `cash` close names the open shift of the outlet the money leaves from. */
+export const approvePosGatewayManualCloseInputSchema = clientInputSchema({
+  idempotencyKey: idempotencyKeySchema,
+  note: z.string().max(500).optional(),
+  shiftId: uuidSchema.optional(),
+});
+export type ApprovePosGatewayManualCloseInput = z.infer<
+  typeof approvePosGatewayManualCloseInputSchema
 >;
 const posGatewayManualCloseParams = z.strictObject({ closeId: uuidSchema });
 
@@ -1298,7 +1309,7 @@ export const approvePosGatewayManualClose = defineEndpoint({
   method: "POST",
   path: `${ADMIN}/refunds/follow-ups/pos-gateway/manual-closes/:closeId/approve`,
   params: posGatewayManualCloseParams,
-  body: approveRefundInputSchema,
+  body: approvePosGatewayManualCloseInputSchema,
   response: dataResponseSchema(posGatewayManualCloseViewSchema),
 });
 /** Rejects a proposal (the proposer or another reconciler): the part stays listed. */

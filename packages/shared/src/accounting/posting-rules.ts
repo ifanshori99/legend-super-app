@@ -395,19 +395,23 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
     ],
   ),
   // legend-e20gv: the gateway part of a POS refund finance paid back by hand
-  // (bank transfer, two people). `order.refunded` already credited the part to
+  // (bank transfer or cash from a shift drawer, two people). `order.refunded` already credited the part to
   // customer_deposit (owed to the guest, receipt booked) or to gateway_clearing
   // (no intent, no receipt that will book); the transfer clears the same
-  // account out of the bank. Exactly one of the two debit amounts is filled.
+  // account out of the bank (transfer) or the till (cash). Exactly one of the
+  // two debit amounts and one of the two credit amounts is filled.
   rule(
     { event: "payment.pos_gateway_manual_refunded" },
     "refund",
-    "Refund bagian gateway POS dibayar manual (transfer bank)",
+    "Refund bagian gateway POS dibayar manual (transfer bank atau tunai dari laci)",
     `${AUTO}; ORD-09; §3.13 Orkestrasi Pembayaran`,
     [
       ["customer_deposit", "debit", "depositIdr"],
       ["gateway_clearing", "debit", "clearingIdr"],
-      ["bank", "credit", "amountIdr"],
+      // legend-7hgg2: a cash close leaves the shift drawer, not the bank; the
+      // amounts fill exactly one of the two credits.
+      ["bank", "credit", "bankIdr"],
+      ["cash_on_hand", "credit", "cashIdr"],
     ],
   ),
   rule(
