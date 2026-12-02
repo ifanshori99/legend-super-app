@@ -374,7 +374,7 @@ export async function recordProviderRefundInTx(
     // transaction, not its fact (legend-o5iyl, the one exception to 1119, see
     // `syntheticFullCoversSql`): closed only when nothing is left of the
     // transaction and no refund of ours is in flight.
-    await tx
+    const closed = await tx
       .update(refundReconHolds)
       .set({
         resolvedAt: now,
@@ -398,7 +398,22 @@ export async function recordProviderRefundInTx(
             ? syntheticFullCoversSql(tenantId, intent, providerPaymentRef)
             : holdFactCoversSql(tenantId, refundReconHolds.id),
         ),
-      );
+      )
+      .returning({ id: refundReconHolds.id });
+    // legend-77vru: ORD-09 refunds this hold kept back run again (the caller
+    // holds the intent lock). Lazy import: import cycle.
+    if (closed.length > 0) {
+      const { replayHeldRecoveryRefunds } =
+        await import("./order-recovery-refund.ts");
+      for (const { id } of closed)
+        await replayHeldRecoveryRefunds(
+          tx,
+          context,
+          input.expectedIntentId,
+          id,
+          { isolate: true },
+        );
+    }
   };
   /** 1103 F4: an insert of a hold that did not land (same key: a replay, or
    * an older report of this id) never leaves a smaller hold behind. A report

@@ -66,6 +66,7 @@ import {
   type GatewayWebhookEvent,
 } from "../db/schema";
 import { withTenant } from "../db/tenant";
+import type { Tx } from "./permission-resolver.ts";
 import { HttpError } from "../lib/http-error";
 import { logger } from "../lib/logger";
 import { recordAudit } from "./core-audit";
@@ -2092,6 +2093,24 @@ async function announceFirstPassHoldOfIntent(
   });
 }
 
+/** legend-77vru: ORD-09 refunds a hold kept back run again once the hold is
+ * closed by the system (the caller holds the intent row lock). Lazy import:
+ * import cycle. */
+async function replayHeldRecoveryRefundsOf(
+  tx: Tx,
+  context: ScopedTenantContext,
+  intentId: string,
+  closed: readonly { id: string }[],
+): Promise<void> {
+  if (closed.length === 0) return;
+  const { replayHeldRecoveryRefunds } =
+    await import("./order-recovery-refund.ts");
+  for (const { id } of closed)
+    await replayHeldRecoveryRefunds(tx, context, intentId, id, {
+      isolate: true,
+    });
+}
+
 /** 1139 P1-1: the event was held on first processing (no refund of ours
  * matched yet) and a retry now matches our refund R, which counts the money on
  * its own. The hold of this event (its stored event id, or its provider refund
@@ -2103,7 +2122,8 @@ async function announceFirstPassHoldOfIntent(
  * R's amount is closed; a larger one (an unreadable amount held the whole
  * payment) stays for finance, and so does any hold when the payment is not
  * known. */
-async function closeUnmatchedHoldOfMatchedRefund(
+/** Exported for the legend-77vru test (the closing and the replay it triggers). */
+export async function closeUnmatchedHoldOfMatchedRefund(
   context: ScopedTenantContext,
   row: GatewayWebhookEvent,
   refund: { amountIdr: number | string },
@@ -2125,7 +2145,7 @@ async function closeUnmatchedHoldOfMatchedRefund(
       )
       .for("update");
     await lockDepositIntentsExclusive(tx, context.tenant.tenantId, intent.id);
-    await tx
+    const closed = await tx
       .update(refundReconHolds)
       .set({
         resolvedAt: now,
@@ -2151,7 +2171,9 @@ async function closeUnmatchedHoldOfMatchedRefund(
                 ),
               ),
         ),
-      );
+      )
+      .returning({ id: refundReconHolds.id });
+    await replayHeldRecoveryRefundsOf(tx, context, intent.id, closed);
     // Not closed (larger than R, or another transaction): finance is told.
     await announceOpenFirstPassHolds(
       tx,
@@ -2171,7 +2193,8 @@ async function closeUnmatchedHoldOfMatchedRefund(
  * and deposit-intent locks); a fact below the hold leaves it open. The intent
  * is the one `recordRefundFor` bound (same candidate rule, signature checked
  * there). */
-async function closeFirstPassHoldCoveredByFact(
+/** Exported for the legend-77vru test (the closing and the replay it triggers). */
+export async function closeFirstPassHoldCoveredByFact(
   context: ScopedTenantContext,
   row: GatewayWebhookEvent,
   refund: { refundId: string; paymentId: string },
@@ -2192,7 +2215,7 @@ async function closeFirstPassHoldCoveredByFact(
       )
       .for("update");
     await lockDepositIntentsExclusive(tx, context.tenant.tenantId, intent.id);
-    await tx
+    const closed = await tx
       .update(refundReconHolds)
       .set({
         resolvedAt: now,
@@ -2211,7 +2234,9 @@ async function closeFirstPassHoldCoveredByFact(
           eq(refundReconHolds.providerPaymentRef, refund.paymentId),
           holdFactCoversSql(context.tenant.tenantId, refundReconHolds.id),
         ),
-      );
+      )
+      .returning({ id: refundReconHolds.id });
+    await replayHeldRecoveryRefundsOf(tx, context, intent.id, closed);
     // Not covered (no fact booked, or a smaller one): still open, finance is told.
     await announceOpenFirstPassHolds(
       tx,

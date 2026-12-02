@@ -106,10 +106,16 @@ const latePaid = (alias: string) =>
 
 // legend-byws7: the open refund holds of the intent (see the header). `alias`
 // is the payment_intents alias.
-const openHolds = (alias: string) =>
-  openReconHoldIdrSql(sql.raw(`${alias}.tenant_id`), sql.raw(`${alias}.id`), {
-    includeCreditUsed: true,
-  });
+// legend-77vru: `ignore` reads the order as if no hold were open, so the
+// ORD-09 consumer can tell a cut the holds cause from one the room causes.
+const openHolds = (alias: string, ignore = false) =>
+  ignore
+    ? sql`0`
+    : openReconHoldIdrSql(
+        sql.raw(`${alias}.tenant_id`),
+        sql.raw(`${alias}.id`),
+        { includeCreditUsed: true },
+      );
 
 // 1116: our own gateway refunds of the intent (not failed) that no other part
 // of `OrderGiven` counts: not a recovery refund of an issue of this order
@@ -163,13 +169,13 @@ const allocated = (alias: string) => {
 // rejected) of it. Needs the aliases `c` (order_issue_charges) and `ci` (its
 // payment intent, left joined). Used by the order's paid (`orderGivenOf`) and
 // by the swap chain's (`chainBalanceOf`) so the two never drift apart.
-const chargeNetSql = (tenantId: string) => sql`(CASE
+const chargeNetSql = (tenantId: string, ignoreHolds = false) => sql`(CASE
     WHEN c.payment_intent_id IS NOT NULL
          AND (ci.id IS NULL OR ${flagged("ci")} OR ${latePaid("ci")}) THEN 0
     ELSE greatest(0, CASE WHEN ci.id IS NULL THEN c.amount_idr
                           ELSE least(c.amount_idr, ${allocated("ci")})
                                - ${providerRefundedForeignIdrSql(sql`${tenantId}::uuid`, sql`ci.id`, undefined, false)}
-                               - ${openHolds("ci")} END
+                               - ${openHolds("ci", ignoreHolds)} END
     - coalesce((SELECT sum(r.amount_idr)
                   FROM payment_refunds r
                  WHERE r.tenant_id = c.tenant_id
@@ -207,7 +213,9 @@ export async function orderGivenOf(
   tx: Tx,
   tenantId: ScopedTenantContext["tenant"]["tenantId"],
   orderId: string,
+  options: { ignoreHolds?: boolean } = {},
 ): Promise<OrderGiven> {
+  const ignoreHolds = options.ignoreHolds === true;
   const orderUuid = ulidToUuid(orderId);
   const result = await tx.execute(sql`
     WITH issues AS (
@@ -252,7 +260,7 @@ export async function orderGivenOf(
                   ELSE greatest(0, s.amount
                          - ${providerRefundedForeignIdrSql(sql`${tenantId}::uuid`, sql`i.id`, undefined, false)}
                          - ${ownRefunds("i", orderUuid)}
-                         - ${openHolds("i")}) END), 0)
+                         - ${openHolds("i", ignoreHolds)}) END), 0)
                  FROM (SELECT t.payment_intent_id, sum(t.amount_idr) AS amount
                          FROM pos_order_tenders t
                         WHERE t.tenant_id = ${tenantId}
@@ -271,7 +279,7 @@ export async function orderGivenOf(
                           ELSE greatest(0, ${allocated("i")}
                                  - ${providerRefundedForeignIdrSql(sql`${tenantId}::uuid`, sql`i.id`, undefined, false)}
                                  - ${ownRefunds("i", orderUuid)}
-                                 - ${openHolds("i")}) END), 0)
+                                 - ${openHolds("i", ignoreHolds)}) END), 0)
                    FROM payment_intents i
                   WHERE i.tenant_id = ${tenantId}
                     AND (i.order_id = ${orderUuid}::uuid
@@ -292,7 +300,7 @@ export async function orderGivenOf(
                         WHERE r.tenant_id = ${tenantId}
                           AND r.order_issue_id IN (SELECT id FROM issues)
                         GROUP BY r.order_issue_id) e))
-            + (SELECT coalesce(sum(${chargeNetSql(tenantId)}), 0)
+            + (SELECT coalesce(sum(${chargeNetSql(tenantId, ignoreHolds)}), 0)
                  FROM order_issue_charges c
                  LEFT JOIN payment_intents ci
                    ON ci.tenant_id = c.tenant_id AND ci.id = c.payment_intent_id
@@ -600,8 +608,9 @@ export async function orderRoomIdr(
   tx: Tx,
   tenantId: ScopedTenantContext["tenant"]["tenantId"],
   orderId: string,
+  options: { ignoreHolds?: boolean } = {},
 ): Promise<number> {
-  const given = await orderGivenOf(tx, tenantId, orderId);
+  const given = await orderGivenOf(tx, tenantId, orderId, options);
   return Math.max(0, given.paidIdr - given.givenIdr);
 }
 
@@ -659,13 +668,15 @@ async function chainBalanceOf(
   tenantId: ScopedTenantContext["tenant"]["tenantId"],
   orderId: string,
   orderItemId: string,
+  options: { ignoreHolds?: boolean } = {},
 ): Promise<ChainBalance | null> {
+  const ignoreHolds = options.ignoreHolds === true;
   const [order] = await tx
     .select({ totalIdr: orders.totalIdr, subtotalIdr: orders.subtotalIdr })
     .from(orders)
     .where(and(eq(orders.tenantId, tenantId), eq(orders.id, orderId)));
   if (!order) return null;
-  const given = await orderGivenOf(tx, tenantId, orderId);
+  const given = await orderGivenOf(tx, tenantId, orderId, { ignoreHolds });
   const items = await tx
     .select({
       id: orderItems.id,
@@ -732,7 +743,7 @@ async function chainBalanceOf(
   // whose item maps to this chain add their live money.
   const charges = await tx.execute(sql`
     SELECT i.order_item_id::text AS item,
-           ${chargeNetSql(tenantId)}::text AS net
+           ${chargeNetSql(tenantId, ignoreHolds)}::text AS net
       FROM order_issue_charges c
       JOIN order_issues i
         ON i.tenant_id = c.tenant_id AND i.id = c.order_issue_id
@@ -804,8 +815,15 @@ export async function lineRefundRoomIdr(
   tenantId: ScopedTenantContext["tenant"]["tenantId"],
   orderId: string,
   orderItemId: string,
+  options: { ignoreHolds?: boolean } = {},
 ): Promise<number | null> {
-  const chain = await chainBalanceOf(tx, tenantId, orderId, orderItemId);
+  const chain = await chainBalanceOf(
+    tx,
+    tenantId,
+    orderId,
+    orderItemId,
+    options,
+  );
   if (!chain) return null;
   return Math.max(0, Math.min(chain.paidIdr, chain.balanceIdr));
 }

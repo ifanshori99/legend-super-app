@@ -38,7 +38,10 @@ import {
   ulidToUuid,
   type ScopedTenantContext,
 } from "@starter/shared/core";
-import type { EventEnvelope } from "@starter/shared/events";
+import {
+  eventEnvelopeSchema,
+  type EventEnvelope,
+} from "@starter/shared/events";
 import type { SystemRefundActor } from "@starter/shared/payment/admin";
 import {
   orderIssueManualRefundApprovedPayloadSchema,
@@ -51,9 +54,11 @@ import { paymentIntents, paymentRefunds } from "../db/schema/index.ts";
 import { paymentAdminIdempotency } from "../db/schema/payment-admin.ts";
 import { posOrders } from "../db/schema/pos-order.ts";
 import { orderItems, orders } from "../db/schema/qr-order.ts";
+import { readDbClock } from "./access.service.ts";
 import { recordAudit } from "./core-audit.ts";
 import { appendOutbox } from "./core-outbox.ts";
 import { HttpError } from "../lib/http-error.ts";
+import { logger } from "../lib/logger.ts";
 import {
   assertLineFits,
   assertOrderBudget,
@@ -89,6 +94,9 @@ const MAX_FAILED_REFUNDS = 3;
 const AUDIT_REJECTED = "order_issue.refund_rejected";
 const AUDIT_REFILED = "order_issue.refund_refiled";
 const AUDIT_REFILE_BLOCKED = "order_issue.refund_refile_blocked";
+/** legend-77vru: the blocked reason of a refund held by an open refund hold. */
+const HELD_BLOCK = "held_by_refund_hold";
+const HELD_SAVEPOINT = "recovery_refund_held";
 const AUDIT_SAFE_FIELDS = [
   "id",
   "orderId",
@@ -99,6 +107,8 @@ const AUDIT_SAFE_FIELDS = [
   "amountIdr",
   "shortfallIdr",
   "roomCutIdr",
+  "roomIdr",
+  "roomWithoutHoldsIdr",
   "status",
   "blockedReason",
   "failureReason",
@@ -296,6 +306,9 @@ export async function deliverOrderRecoveryRefundEvent(
     after: Record<string, string | number>,
     reason: string | null,
   ): Promise<void> => {
+    // legend-77vru: a replay blocked for another reason than before (held,
+    // then nothing left) is a new fact for the person reading the issue.
+    const blockedReason = after.blockedReason;
     const [existing] = await tx
       .select({ id: auditLogs.id })
       .from(auditLogs)
@@ -305,6 +318,11 @@ export async function deliverOrderRecoveryRefundEvent(
           gte(auditLogs.createdAt, auditSince),
           sql`${auditLogs.event}->>'objectId' = ${issue.id}`,
           sql`${auditLogs.event}->>'action' = ${action}`,
+          ...(typeof blockedReason === "string"
+            ? [
+                sql`${auditLogs.event}->'maskedChanges'->'after'->>'blockedReason' = ${blockedReason}`,
+              ]
+            : []),
         ),
       )
       .limit(1);
@@ -462,6 +480,7 @@ export async function deliverOrderRecoveryRefundEvent(
 
   let split: ReturnType<typeof recoveryRefundSplit>;
   let promo: RecoveryRefundPromo | undefined;
+  let promoSavepoint = false;
   try {
     // Order amounts that fail their tax-mode identity are refused before the
     // promo port changes anything.
@@ -611,6 +630,12 @@ export async function deliverOrderRecoveryRefundEvent(
           typeof orderPromoPartialRefundPort.recomputeAfterPartialRefund
         >
       >;
+      // legend-77vru: a refund held by an open hold must leave the promo as it
+      // was (the item is refunded later, by the replay): the recompute is
+      // undone with this savepoint, so the other items of the order do not see
+      // this one as processed.
+      await tx.execute(sql.raw(`SAVEPOINT ${HELD_SAVEPOINT}`));
+      promoSavepoint = true;
       try {
         recomputed =
           await orderPromoPartialRefundPort.recomputeAfterPartialRefund(
@@ -683,6 +708,28 @@ export async function deliverOrderRecoveryRefundEvent(
       lineRoomIdr ?? 0,
       await orderRoomIdr(tx, tenantId, order.id),
     );
+    // legend-77vru: a cut the open refund holds cause is held, not filed: the
+    // refund would be short for good once finance closes the hold as not this
+    // intent. Nothing is filed; closing the hold replays this event
+    // (`replayHeldRecoveryRefunds`), which reads the room again.
+    if (capIdr < split.amountIdr) {
+      const capWithoutHoldsIdr = Math.min(
+        (await lineRefundRoomIdr(tx, tenantId, order.id, issue.orderItemId, {
+          ignoreHolds: true,
+        })) ?? 0,
+        await orderRoomIdr(tx, tenantId, order.id, { ignoreHolds: true }),
+      );
+      if (capWithoutHoldsIdr > capIdr) {
+        if (promoSavepoint)
+          await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${HELD_SAVEPOINT}`));
+        await blocked(HELD_BLOCK, {
+          wantedIdr: split.amountIdr,
+          roomIdr: capIdr,
+          roomWithoutHoldsIdr: capWithoutHoldsIdr,
+        });
+        return;
+      }
+    }
     if (capIdr <= 0) {
       await blocked("over_order_room", { wantedIdr: split.amountIdr });
       return;
@@ -1172,6 +1219,26 @@ export async function refileRecoveryRefundAfterFailure(
     failedRefund.amountIdr >
       (await orderRoomIdr(tx, tenantId, laneIssue.orderId))
   ) {
+    // legend-77vru: short only because of an open refund hold: held, not a
+    // final failure. Closing the hold files it again (`replayHeldRecoveryRefunds`).
+    if (
+      failedRefund.amountIdr <=
+      (await orderRoomIdr(tx, tenantId, laneIssue.orderId, {
+        ignoreHolds: true,
+      }))
+    ) {
+      await auditIssue(
+        AUDIT_REFILE_BLOCKED,
+        {
+          id: issueId,
+          refundId: failedRefund.id,
+          blockedReason: HELD_BLOCK,
+          failureReason,
+        },
+        "Refund item gagal ditahan: dana pesanan dikunci hold refund yang belum diputus",
+      );
+      return;
+    }
     await auditIssue(
       AUDIT_REFILE_BLOCKED,
       {
@@ -1274,4 +1341,268 @@ export async function refileRecoveryRefundAfterFailure(
       };
     },
   );
+}
+
+const MANUAL_REFUND_EVENT = "order_issue.manual_refund_approved";
+
+const AUDIT_REPLAY_FAILED = "order_issue.held_replay_failed";
+
+/** Alarm row of a replay that threw on a system close: once per issue and hold. */
+async function auditReplayFailed(
+  tx: Tx,
+  context: ScopedTenantContext,
+  input: { issueId: string; outletId: string; holdId: string; now: Date },
+): Promise<void> {
+  const tenantId = context.tenant.tenantId;
+  const [existing] = await tx
+    .select({ id: auditLogs.id })
+    .from(auditLogs)
+    .where(
+      and(
+        eq(auditLogs.tenantId, tenantId),
+        sql`${auditLogs.event}->>'objectId' = ${input.issueId}`,
+        sql`${auditLogs.event}->>'action' = ${AUDIT_REPLAY_FAILED}`,
+        sql`${auditLogs.event}->'maskedChanges'->'after'->>'holdId' = ${input.holdId}`,
+      ),
+    )
+    .limit(1);
+  if (existing) return;
+  await recordAudit(
+    tx,
+    context,
+    {
+      id: createUlid(input.now.getTime()),
+      tenantId,
+      outletId: input.outletId,
+      actorType: "system",
+      actorId: null,
+      deviceId: null,
+      action: AUDIT_REPLAY_FAILED,
+      objectType: "order_issue",
+      objectId: input.issueId,
+      reason:
+        "Refund item gagal yang ditahan tidak bisa dijalankan ulang setelah hold ditutup: perlu dicek orang",
+      maskedChanges: {
+        before: null,
+        after: { id: input.issueId, holdId: input.holdId },
+      },
+      ipHash: null,
+      sensitiveAccess: false,
+      retentionClass: "audit_2y",
+      createdAt: toIsoDateTime(input.now),
+    },
+    ["id", "holdId"],
+  );
+}
+
+/**
+ * legend-77vru: finance closed a refund hold of `intentId` (any resolution).
+ * Every ORD-09 refund the hold kept back (audit `blockedReason`
+ * `held_by_refund_hold`, nothing live filed) is run again with the room as it
+ * is now, in the same transaction:
+ * - held at its first filing (no refund row yet): the issue's
+ *   `order_issue.manual_refund_approved` event is appended again through the
+ *   outbox (a copy of the first one: same payload and actor, so four-eyes
+ *   reads the same parties), once per issue and hold (idempotency key). The
+ *   consumer re-reads the room: the full amount when the hold was not this
+ *   intent's, the room as cut when it was (counted against the intent).
+ * - held at a refile (its refund failed `approval_expired` or
+ *   `approver_unauthorized`): `refileRecoveryRefundAfterFailure` runs again for
+ *   the latest failed refund (idempotent per failed refund).
+ * A replay that is still held (another open hold) or ends in another block
+ * changes nothing more than an audit row. Only held issues are touched.
+ * The caller holds the intent row lock. Returns the number of issues replayed.
+ * `isolate` (the closes the system makes: webhook, provider fact): each issue
+ * runs in a savepoint and a failure only logs and audits
+ * `order_issue.held_replay_failed`, so the close itself (the fact, the hold,
+ * the webhook row) never fails on a replay; nothing is filed then. The manual
+ * resolve may throw.
+ */
+export async function replayHeldRecoveryRefunds(
+  tx: Tx,
+  context: ScopedTenantContext,
+  intentId: string,
+  holdId: string,
+  options: { isolate?: boolean } = {},
+): Promise<number> {
+  const tenantId = context.tenant.tenantId;
+  // The database clock, moved past the last fact on the intent (the caller
+  // holds its row lock): the same fact time every other money writer uses.
+  const now = await lockIntentsForFact(
+    tx,
+    tenantId,
+    [intentId],
+    await readDbClock(tx),
+  );
+  const candidates = await tx.execute(sql`
+    SELECT i.id::text AS id, i.outlet_id::text AS outlet_id,
+           o.created_at AS order_created_at
+      FROM order_issues i
+      JOIN orders o ON o.tenant_id = i.tenant_id AND o.id = i.order_id
+     WHERE i.tenant_id = ${tenantId}
+       AND i.resolution = 'manual_refund'
+       AND i.status = 'resolved'
+       AND i.refund_rejected_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM payment_refunds r
+                        WHERE r.tenant_id = i.tenant_id
+                          AND r.order_issue_id = i.id AND r.status <> 'failed')
+       AND (o.payment_intent_id = ${intentId}::uuid
+            OR EXISTS (SELECT 1 FROM payment_intents pi
+                        WHERE pi.tenant_id = o.tenant_id
+                          AND pi.id = ${intentId}::uuid
+                          AND (pi.order_id = o.id
+                               OR (o.payment_link_id IS NOT NULL
+                                   AND pi.payment_link_id = o.payment_link_id)))
+            OR EXISTS (SELECT 1 FROM order_issue_charges c
+                        WHERE c.tenant_id = o.tenant_id AND c.order_id = o.id
+                          AND c.payment_intent_id = ${intentId}::uuid))
+     ORDER BY i.id
+  `);
+  const replayIssue = async (
+    tx: Tx,
+    row: (typeof candidates.rows)[number],
+  ): Promise<number> => {
+    const issueId = String(row.id);
+    const [held] = await tx
+      .select({ id: auditLogs.id })
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.tenantId, tenantId),
+          // Written after the order existed: bounds the scan to one order.
+          gte(
+            auditLogs.createdAt,
+            row.order_created_at instanceof Date
+              ? row.order_created_at
+              : new Date(String(row.order_created_at)),
+          ),
+          sql`${auditLogs.event}->>'objectId' = ${issueId}`,
+          sql`${auditLogs.event}->>'action' IN (${AUDIT_BLOCKED}, ${AUDIT_REFILE_BLOCKED})`,
+          sql`${auditLogs.event}->'maskedChanges'->'after'->>'blockedReason' = ${HELD_BLOCK}`,
+        ),
+      )
+      .limit(1);
+    if (!held) return 0;
+    const [failed] = await tx
+      .select()
+      .from(paymentRefunds)
+      .where(
+        and(
+          eq(paymentRefunds.tenantId, tenantId),
+          eq(paymentRefunds.orderIssueId, issueId),
+          eq(paymentRefunds.status, "failed"),
+        ),
+      )
+      .orderBy(
+        sql`${paymentRefunds.createdAt} DESC`,
+        sql`${paymentRefunds.id} DESC`,
+      )
+      .limit(1);
+    if (failed) {
+      await refileRecoveryRefundAfterFailure(tx, context, failed, now);
+      return 1;
+    }
+    const [first] = await tx
+      .select()
+      .from(domainEventOutbox)
+      .where(
+        and(
+          eq(domainEventOutbox.tenantId, tenantId),
+          eq(domainEventOutbox.aggregateType, "order_issue"),
+          eq(domainEventOutbox.aggregateId, issueId),
+          sql`${domainEventOutbox.event}->>'name' = ${MANUAL_REFUND_EVENT}`,
+        ),
+      )
+      .orderBy(domainEventOutbox.sequence)
+      .limit(1);
+    if (!first) return 0;
+    const idempotencyKey =
+      `${MANUAL_REFUND_EVENT}:${issueId}:hold:${holdId}`.slice(0, 100);
+    const [done] = await tx
+      .select({ id: domainEventOutbox.id })
+      .from(domainEventOutbox)
+      .where(
+        and(
+          eq(domainEventOutbox.tenantId, tenantId),
+          eq(domainEventOutbox.aggregateType, "order_issue"),
+          eq(domainEventOutbox.aggregateId, issueId),
+          sql`${domainEventOutbox.event}->>'idempotencyKey' = ${idempotencyKey}`,
+        ),
+      )
+      .limit(1);
+    if (done) return 0;
+    const [last] = await tx
+      .select({
+        last: sql<number>`coalesce(max(${domainEventOutbox.sequence}), 0)`,
+      })
+      .from(domainEventOutbox)
+      .where(
+        and(
+          eq(domainEventOutbox.tenantId, tenantId),
+          eq(domainEventOutbox.destination, first.destination),
+          eq(domainEventOutbox.aggregateType, "order_issue"),
+          eq(domainEventOutbox.aggregateId, issueId),
+        ),
+      );
+    const event = eventEnvelopeSchema.parse({
+      ...(first.event as Record<string, unknown>),
+      id: createUlid(now.getTime()),
+      sequence: Number(last?.last ?? 0) + 1,
+      occurredAt: toIsoDateTime(now),
+      idempotencyKey,
+    });
+    await appendOutbox(tx, context, {
+      id: createUlid(now.getTime()),
+      event,
+      destination: first.destination,
+      direction: null,
+      peerId: null,
+    });
+    return 1;
+  };
+  let replayed = 0;
+  for (const row of candidates.rows) {
+    if (options.isolate !== true) {
+      replayed += await replayIssue(tx, row);
+      continue;
+    }
+    // A system close (webhook, provider fact) must never fail on a replay: the
+    // replay runs in a savepoint; when it throws, only it is undone and the
+    // failure is logged and audited once per issue and hold.
+    try {
+      replayed += await tx.transaction((savepoint) =>
+        replayIssue(savepoint as unknown as Tx, row),
+      );
+    } catch (error) {
+      logger.error(
+        {
+          holdId,
+          orderIssueId: String(row.id),
+          error: error instanceof Error ? error.message : "unknown",
+        },
+        "held ORD-09 refund replay failed",
+      );
+      try {
+        // Its own savepoint: a failed audit insert aborts only itself, never
+        // the fact or the hold of the close.
+        await tx.transaction((savepoint) =>
+          auditReplayFailed(savepoint as unknown as Tx, context, {
+            issueId: String(row.id),
+            outletId: String(row.outlet_id),
+            holdId,
+            now,
+          }),
+        );
+      } catch (auditError) {
+        logger.error(
+          {
+            holdId,
+            error: auditError instanceof Error ? auditError.message : "unknown",
+          },
+          "held ORD-09 refund replay audit failed",
+        );
+      }
+    }
+  }
+  return replayed;
 }
