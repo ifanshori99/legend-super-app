@@ -1013,4 +1013,131 @@ describe("customer credit lowers the submitted bill at once (legend-ei9ot)", () 
     expect(await depositOfBill(bill.order.id)).toBe(0);
     expect(await creditSpent(bill.sessionId)).toBe(0);
   });
+
+  const cashTender = (orderId: string, amount: number) =>
+    owner.query(
+      `INSERT INTO pos_order_tenders
+         (tenant_id, outlet_id, order_id, method, provider, amount_idr,
+          received_idr, change_idr, status, requested_at, resolved_at)
+       VALUES ($1, $2, $3, 'cash', 'manual', $4, $4, 0, 'captured', now(), now())`,
+      [fx.tenant.tenantId, fx.tenant.outletId, ulidToUuid(orderId), amount],
+    );
+
+  const orderEvents = async (orderId: string) =>
+    (
+      await owner.query<{ payload: Record<string, number> }>(
+        `SELECT payload FROM order_events WHERE tenant_id=$1 AND order_id=$2
+          AND type='order.deposit_applied' ORDER BY sequence`,
+        [fx.tenant.tenantId, ulidToUuid(orderId)],
+      )
+    ).rows;
+
+  it("CREDIT-REPRICE-04 part of the bill already paid in cash: the deposit stops at total minus cash, nothing is left to pay, and an event is written", async () => {
+    const bill = await creditedBill();
+    await cashTender(bill.order.id, 20_000);
+
+    wireProductionCredit();
+    await applyCredit(bill.profileId, bill.sessionId, 13_000);
+
+    expect(await depositOfBill(bill.order.id)).toBe(13_000);
+    const read = await readBill(fx, bill.order.id);
+    expect(
+      read.totalIdr - read.depositIdr - (await capturedIdr(fx, bill.order.id)),
+      "cash + credit == total: nothing is left to pay",
+    ).toBe(0);
+    expect(await orderEvents(bill.order.id)).toEqual([
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          fromDepositIdr: 0,
+          depositAppliedIdr: 13_000,
+        }),
+      }),
+    ]);
+  });
+
+  it("CREDIT-REPRICE-05 an EDC sale still pending for the bill: credit is refused 409 and neither the deposit nor the credit moves", async () => {
+    const bill = await creditedBill();
+    const terminalId = randomUUID();
+    await owner.query(
+      `INSERT INTO payment_edc_terminals
+         (id, tenant_id, outlet_id, bank_code, terminal_id, merchant_id, model,
+          connection, ip_address, supported_methods, status)
+       VALUES ($1, $2, $3, 'bca', $4, $5, 'Test EDC', 'lan',
+               '10.0.0.9', ARRAY['card'], 'active')`,
+      [
+        terminalId,
+        fx.tenant.tenantId,
+        fx.tenant.outletId,
+        `TID-${terminalId.slice(0, 8)}`,
+        `MID-${terminalId.slice(0, 8)}`,
+      ],
+    );
+    const read = await fx.get(`${fx.base}/${bill.order.id}`);
+    await owner.query(
+      `INSERT INTO edc_transactions
+         (id, tenant_id, outlet_id, terminal_id, bank, reference, idempotency_key,
+          request_fingerprint, amount_idr, method, status, type, mode, trace)
+       VALUES ($1, $2, $3, $4, 'bca', $5, $6, 'fp', $7, 'card', 'pending', 'sale', 'ecr', $8)`,
+      [
+        randomUUID(),
+        fx.tenant.tenantId,
+        fx.tenant.outletId,
+        terminalId,
+        read.body.data.number as string,
+        randomUUID(),
+        BILL_IDR,
+        randomUUID().slice(0, 12),
+      ],
+    );
+
+    wireProductionCredit();
+    await expect(
+      applyCredit(bill.profileId, bill.sessionId),
+    ).rejects.toMatchObject({ code: "EDC_REQUEST_OPEN", status: 409 });
+    expect(await depositOfBill(bill.order.id)).toBe(0);
+    expect(await creditUseRows(bill.sessionId)).toBe(0);
+    expect(await creditLeft(bill.profileId)).toBe(SOURCE_CREDIT_IDR);
+    expect(await orderEvents(bill.order.id)).toEqual([]);
+  });
+
+  it("CREDIT-REPRICE-06 a QR tender authorized for the old total but with no hold row: credit is refused 409 and nothing moves", async () => {
+    const bill = await creditedBill();
+    const linkId = randomUUID();
+    await owner.query(
+      `INSERT INTO payment_links
+         (id, tenant_id, outlet_id, token_hash, reference, subtotal_idr, total_idr, paid_idr, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, 0, 'reprice-test')`,
+      [
+        linkId,
+        fx.tenant.tenantId,
+        fx.tenant.outletId,
+        randomUUID().replaceAll("-", "").padEnd(64, "0"),
+        `RP-${linkId.slice(0, 8)}`,
+        BILL_IDR,
+      ],
+    );
+    await owner.query(
+      `INSERT INTO pos_order_tenders
+         (tenant_id, outlet_id, order_id, method, provider, payment_link_id,
+          payment_link_token_sealed, amount_idr, status, requested_at)
+       VALUES ($1, $2, $3, 'qris', 'doit', $4, 'sealed-test', $5, 'authorized', now())`,
+      [
+        fx.tenant.tenantId,
+        fx.tenant.outletId,
+        ulidToUuid(bill.order.id),
+        linkId,
+        BILL_IDR,
+      ],
+    );
+    expect(await readHold(fx, bill.order.id)).toBeFalsy();
+
+    wireProductionCredit();
+    await expect(
+      applyCredit(bill.profileId, bill.sessionId),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await depositOfBill(bill.order.id)).toBe(0);
+    expect(await creditUseRows(bill.sessionId)).toBe(0);
+    expect(await creditLeft(bill.profileId)).toBe(SOURCE_CREDIT_IDR);
+    expect(await orderEvents(bill.order.id)).toEqual([]);
+  });
 });

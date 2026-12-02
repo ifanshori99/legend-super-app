@@ -5,6 +5,7 @@ import {
   assertOutletInScope,
   idr,
   type OutletId,
+  userIdSchema,
   type ScopedTenantContext,
   uuidToUlid,
 } from "@starter/shared/core";
@@ -45,6 +46,7 @@ import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-forei
 import { assertNoActiveQrisHold } from "./pos-qris-hold.ts";
 import {
   assertNoOpenEdcRequest,
+  appendOrderEvent,
   assertNoPendingGatewayTender,
   capturedIdr as capturedTendersIdr,
   posDepositFor,
@@ -753,6 +755,18 @@ export async function applyReservationCustomerCredit(
             eq(posOrders.orderId, order.id),
           ),
         );
+      await appendOrderEvent(tx, context, {
+        order,
+        type: "order.deposit_applied",
+        payload: {
+          fromDepositIdr: order.depositAppliedIdr,
+          depositAppliedIdr: deposit,
+          source: "reservation_customer_credit",
+          totalIdr: order.totalIdr,
+        },
+        caller: { userId: userIdSchema.parse(actorUserId), deviceId: null },
+        now,
+      });
     }
     const response = { amountIdr: input.amountIdr, tableSessionId: session.id };
     await storeIdempotencyResult(
