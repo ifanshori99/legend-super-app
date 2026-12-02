@@ -65,6 +65,7 @@ import {
   PAYROLL_SEAL_KEY_VERSION,
 } from "../lib/payroll-sealed.ts";
 import { REFERENCE_TER } from "./fixtures/payroll/statutory-tables.ts";
+import { coverReceivableMonth } from "./fixtures/payroll/pph21-cover-receivable.ts";
 import {
   agent,
   originHeader,
@@ -213,6 +214,10 @@ type Slip = {
   receivable?: number;
   /** Earlier receivable collected from this slip's pay (pph21_receivable line). */
   collected?: number;
+  /** Gross-up tax allowance paid as a taxable earning (already withheld). */
+  allowance?: number;
+  /** Tax borne by the employer (net scheme): in `pph`, not withheld. */
+  borne?: number;
   method?: "ter" | "annual_recalculation";
   /**
    * Non-taxable earning (a reimbursement line) on top of `gross`. A valid slip
@@ -320,6 +325,19 @@ function calculation(slip: Slip, dates: RunDates) {
     },
   ];
   const nonTaxable = slip.nonTaxable ?? 0;
+  const allowance = slip.allowance ?? 0;
+  const borne = slip.borne ?? 0;
+  if (allowance > 0)
+    lines.push({
+      componentCode: "TUNJPAJAK",
+      name: "Tunjangan pajak",
+      category: "tax_allowance",
+      kind: "earning",
+      amountIdr: allowance,
+      taxable: true,
+      quantity: null,
+      sourceId: null,
+    });
   if (nonTaxable > 0)
     lines.push({
       componentCode: "REIMB",
@@ -333,7 +351,8 @@ function calculation(slip: Slip, dates: RunDates) {
     });
   const receivable = slip.receivable ?? 0;
   const collected = slip.collected ?? 0;
-  const withheld = slip.pph - receivable;
+  // pph (the deposit T) = withheld (incl. allowance) + borne + receivable.
+  const withheld = slip.pph - receivable - borne;
   const deductions = withheld + collected;
   if (withheld > 0)
     lines.push({
@@ -366,9 +385,9 @@ function calculation(slip: Slip, dates: RunDates) {
     periodStart: dates.periodStart,
     periodEnd: dates.periodEnd,
     payDate: dates.payDate,
-    grossIdr: slip.gross + nonTaxable,
+    grossIdr: slip.gross + nonTaxable + allowance,
     deductionsIdr: deductions,
-    netIdr: slip.gross + nonTaxable - deductions,
+    netIdr: slip.gross + nonTaxable + allowance - deductions,
     pph21Idr: slip.pph,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
@@ -381,17 +400,17 @@ function calculation(slip: Slip, dates: RunDates) {
       method,
       terCategory: null,
       terRateBp: method === "ter" ? slip.bp : null,
-      taxableGrossIdr: slip.gross,
+      taxableGrossIdr: slip.gross + allowance + borne,
       pph21Idr: slip.pph,
       pph21WithheldIdr: withheld,
-      taxAllowanceIdr: 0,
-      pph21EmployerBorneIdr: 0,
+      taxAllowanceIdr: allowance,
+      pph21EmployerBorneIdr: borne,
       pph21RefundIdr: 0,
       pph21EmployerRefundIdr: 0,
       ...(receivable > 0 ? { pph21ReceivableIdr: receivable } : {}),
       noTaxIdSurchargeApplied: false,
       grossSchemeBaseIdr: slip.gross,
-      employerSchemeBaseIdr: 0,
+      employerSchemeBaseIdr: allowance + borne,
     },
     paymentMethod: "bank_transfer",
   };
@@ -405,21 +424,24 @@ const STEPS = [
 
 function totalsFor(slips: Slip[]) {
   const nonTaxable = slips.reduce((sum, s) => sum + (s.nonTaxable ?? 0), 0);
-  const gross = slips.reduce((sum, s) => sum + s.gross, 0) + nonTaxable;
+  const allowance = slips.reduce((sum, s) => sum + (s.allowance ?? 0), 0);
+  const borne = slips.reduce((sum, s) => sum + (s.borne ?? 0), 0);
+  const gross =
+    slips.reduce((sum, s) => sum + s.gross, 0) + nonTaxable + allowance;
   const pph = slips.reduce((sum, s) => sum + s.pph, 0);
   const receivable = slips.reduce((sum, s) => sum + (s.receivable ?? 0), 0);
   const collected = slips.reduce((sum, s) => sum + (s.collected ?? 0), 0);
-  const net = gross - (pph - receivable) - collected;
+  const net = gross - (pph - receivable - borne) - collected;
   return {
     employeeCount: slips.length,
     grossIdr: gross,
-    deductionsIdr: pph - receivable + collected,
+    deductionsIdr: pph - receivable - borne + collected,
     netIdr: net,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
     pph21Idr: pph,
-    pph21WithheldIdr: pph - receivable,
-    pph21EmployerBorneIdr: 0,
+    pph21WithheldIdr: pph - receivable - borne,
+    pph21EmployerBorneIdr: borne,
     pph21RefundIdr: 0,
     pph21EmployerRefundIdr: 0,
     pph21EmployerAllowanceRefundIdr: 0,
@@ -1307,6 +1329,49 @@ describe("Coretax A1 export: Article21IncomeTax is the PPh 21 already withheld",
     expect(salary(block)).toBe(12_000_000 + 9_000_000 + 20_000_000);
     // Neighbour without a receivable is untouched.
     expect(withheld(blocks.get(other.nik!)!)).toBe(80_000);
+  });
+
+  it("[coretax-a1-article21-allowance-borne-receivable] a slip from the real engine with W, tax allowance, employer-borne tax and receivable all above 0 gives Article21IncomeTax = T = W + allowance + borne + receivable; the allowance and borne tax sit in OtherBenefit, the taxable gross adds up", async () => {
+    const m = coverReceivableMonth();
+    // The month really carries every part (else this test proves nothing).
+    expect(m.taxAllowanceIdr).toBeGreaterThan(0);
+    expect(m.pph21EmployerBorneIdr).toBeGreaterThan(0);
+    expect(m.pph21ReceivableIdr).toBeGreaterThan(0);
+    expect(m.pph21WithheldIdr - m.taxAllowanceIdr).toBeGreaterThan(0); // W
+    expect(
+      m.pph21WithheldIdr + m.pph21EmployerBorneIdr + m.pph21ReceivableIdr,
+    ).toBe(m.pph21Idr);
+
+    const world = await makeWorld(digits(16));
+    const emp = await makeEmployee(world);
+    await seedRun(
+      world,
+      "locked",
+      [
+        {
+          emp,
+          gross: m.linesIdr,
+          bp: m.terRateBp,
+          pph: m.pph21Idr,
+          receivable: m.pph21ReceivableIdr,
+          allowance: m.taxAllowanceIdr,
+          borne: m.pph21EmployerBorneIdr,
+        },
+      ],
+      runDates(4),
+    );
+    const { xml } = await exportA1Ok(world);
+    const block = a1ByNik(xml).get(emp.nik!)!;
+    expect(withheld(block)).toBe(m.pph21Idr);
+    // Never the cash the employee paid (W + allowance) alone.
+    expect(withheld(block)).not.toBe(m.pph21WithheldIdr);
+    expect(salary(block)).toBe(m.linesIdr);
+    expect(Number(field(block, "OtherBenefit"))).toBe(
+      m.taxAllowanceIdr + m.pph21EmployerBorneIdr,
+    );
+    expect(Number(field(block, "OtherBenefit")) + salary(block)).toBe(
+      m.taxableGrossIdr,
+    );
   });
 });
 

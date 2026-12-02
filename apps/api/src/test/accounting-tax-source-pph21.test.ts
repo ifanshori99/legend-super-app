@@ -42,6 +42,7 @@ import { withTenant } from "../db/tenant";
 import { HRIS_PII_KEY_VERSION, sealHrisPii } from "../lib/hris-pii";
 import { sealPayrollValue } from "../lib/payroll-sealed";
 import { defaultTaxLineSource } from "../services/accounting-tax-line-source";
+import { coverReceivableMonth } from "./fixtures/payroll/pph21-cover-receivable";
 
 const fixtureTenant = cafeLegendPlatformFixtures.tenant.id;
 const owner = new Pool({
@@ -248,6 +249,8 @@ function calculationOf(
     taxIdr: number;
     receivableIdr?: number;
     collectedIdr?: number;
+    allowanceIdr?: number;
+    borneIdr?: number;
   },
   periodStart: string,
   periodEnd: string,
@@ -256,7 +259,10 @@ function calculationOf(
   // Employee receivable (B8): PPh 21 owed stays taxIdr, only the rest is withheld.
   const receivable = slip.receivableIdr ?? 0;
   const collected = slip.collectedIdr ?? 0;
-  const withheld = taxIdr - receivable;
+  const allowance = slip.allowanceIdr ?? 0;
+  const borne = slip.borneIdr ?? 0;
+  // taxIdr (the deposit T) = withheld (incl. allowance) + borne + receivable.
+  const withheld = taxIdr - receivable - borne;
   const deductions = withheld + collected;
   return payslipCalculationSchema.parse({
     employeeId: employee.id,
@@ -267,9 +273,9 @@ function calculationOf(
     periodStart,
     periodEnd,
     payDate: periodEnd,
-    grossIdr: baseIdr,
+    grossIdr: baseIdr + allowance,
     deductionsIdr: deductions,
-    netIdr: baseIdr - deductions,
+    netIdr: baseIdr + allowance - deductions,
     pph21Idr: taxIdr,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
@@ -286,6 +292,20 @@ function calculationOf(
         quantity: null,
         sourceId: null,
       },
+      ...(allowance > 0
+        ? [
+            {
+              componentCode: "TUNJPAJAK",
+              name: "Tunjangan pajak",
+              category: "tax_allowance",
+              kind: "earning",
+              amountIdr: allowance,
+              taxable: true,
+              quantity: null,
+              sourceId: null,
+            },
+          ]
+        : []),
       ...(withheld > 0
         ? [
             {
@@ -321,17 +341,17 @@ function calculationOf(
       method: "ter",
       terCategory: "A",
       terRateBp: 250,
-      taxableGrossIdr: baseIdr,
+      taxableGrossIdr: baseIdr + allowance + borne,
       pph21Idr: taxIdr,
       pph21WithheldIdr: withheld,
-      taxAllowanceIdr: 0,
-      pph21EmployerBorneIdr: 0,
+      taxAllowanceIdr: allowance,
+      pph21EmployerBorneIdr: borne,
       pph21RefundIdr: 0,
       pph21EmployerRefundIdr: 0,
       ...(receivable > 0 ? { pph21ReceivableIdr: receivable } : {}),
       noTaxIdSurchargeApplied: employee.npwp === null,
       grossSchemeBaseIdr: baseIdr,
-      employerSchemeBaseIdr: 0,
+      employerSchemeBaseIdr: allowance + borne,
     },
     paymentMethod: "cash",
   });
@@ -362,6 +382,10 @@ type Slip = {
   receivableIdr?: number;
   /** Earlier receivable collected from this slip's pay. */
   collectedIdr?: number;
+  /** Gross-up tax allowance paid as a taxable earning (already withheld). */
+  allowanceIdr?: number;
+  /** Tax borne by the employer (net scheme): in taxIdr, not withheld. */
+  borneIdr?: number;
 };
 
 type PostedRun = {
@@ -473,7 +497,11 @@ async function seedRun(
   let entryId: string | null = null;
   if (posted && ledger !== "none") {
     const credited = ledger === "match" ? taxIdr : ledger;
-    const gross = slips.reduce((sum, s) => sum + s.baseIdr, 0);
+    // Expense = pay + the employer-covered tax (allowance and borne tax).
+    const gross = slips.reduce(
+      (sum, s) => sum + s.baseIdr + (s.allowanceIdr ?? 0) + (s.borneIdr ?? 0),
+      0,
+    );
     // Net employee receivable raised (+) or collected (-) by the run: Dr / Cr 1204.
     const recv = slips.reduce(
       (sum, s) => sum + (s.receivableIdr ?? 0) - (s.collectedIdr ?? 0),
@@ -700,6 +728,41 @@ describe("legend-v4v7c PPh 21 tax line source", () => {
     });
     expect(lineOf(lines, budi)).toMatchObject({ taxIdr: 90_000 });
     expect(lines.reduce((sum, line) => sum + line.taxIdr, 0)).toBe(460_000);
+  });
+
+  it("legend-f2rv a real engine slip with W, tax allowance, employer-borne tax and receivable all above 0 reports T = W + allowance + borne + receivable and ties to the ledger", async () => {
+    const m = coverReceivableMonth();
+    expect(m.taxAllowanceIdr).toBeGreaterThan(0);
+    expect(m.pph21EmployerBorneIdr).toBeGreaterThan(0);
+    expect(m.pph21ReceivableIdr).toBeGreaterThan(0);
+    expect(m.pph21WithheldIdr - m.taxAllowanceIdr).toBeGreaterThan(0); // W
+    const world = await makeEntity(await makeTenant());
+    const sari = await makeEmployee(world, {
+      name: "Sari Wulandari",
+      npwp: "012345678901234",
+    });
+    await seedRun(world, {
+      status: "locked",
+      slips: [
+        {
+          employee: sari,
+          baseIdr: m.linesIdr,
+          taxIdr: m.pph21Idr,
+          receivableIdr: m.pph21ReceivableIdr,
+          allowanceIdr: m.taxAllowanceIdr,
+          borneIdr: m.pph21EmployerBorneIdr,
+        },
+      ],
+    });
+
+    const lines = await pph21Lines(world);
+
+    expect(lines).toHaveLength(1);
+    expect(lineOf(lines, sari)).toMatchObject({
+      baseIdr: m.taxableGrossIdr,
+      taxIdr: m.pph21Idr,
+    });
+    expect(lineOf(lines, sari)!.taxIdr).toBeGreaterThan(m.pph21WithheldIdr);
   });
 
   it("legend-f2rv refuses when the ledger holds only the withheld part of a PPh 21 that carries a receivable: the deposit would be short", async () => {
