@@ -292,3 +292,8 @@ export async function alertOverdueEdcReconciliation(
   }
   return result;
 }
+
+export async function alertEcrApprovedWithoutSettlement(
+  _context: ScopedTenantContext,
+  _now: Date = new Date(),
+): Promise<void> {}
