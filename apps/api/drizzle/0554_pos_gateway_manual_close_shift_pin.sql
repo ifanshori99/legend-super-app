@@ -1,0 +1,2 @@
+ALTER TABLE "cash_movements" ADD CONSTRAINT "cash_movements_tenant_id_id_shift_key" UNIQUE("tenant_id","id","shift_id");--> statement-breakpoint
+ALTER TABLE "pos_gateway_manual_closes" ADD CONSTRAINT "pos_gateway_manual_closes_cash_movement_shift_fk" FOREIGN KEY ("tenant_id","cash_movement_id","shift_id") REFERENCES "public"."cash_movements"("tenant_id","id","shift_id") ON DELETE no action ON UPDATE no action;

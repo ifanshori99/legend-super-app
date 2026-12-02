@@ -403,6 +403,13 @@ export const cashMovements = pgTable(
   },
   (table) => [
     unique("cash_movements_tenant_id_id_key").on(table.tenantId, table.id),
+    // legend-dfkgi: lets a row that points at a movement also pin its shift
+    // (pos_gateway_manual_closes_cash_movement_shift_fk).
+    unique("cash_movements_tenant_id_id_shift_key").on(
+      table.tenantId,
+      table.id,
+      table.shiftId,
+    ),
     unique("cash_movements_idempotency_key").on(
       table.tenantId,
       table.shiftId,
