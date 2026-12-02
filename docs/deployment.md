@@ -267,6 +267,10 @@ from the next tax year). It is idempotent and prints counts only.
 
 Apply migrations once per release. Both servers honor `PORT` and `HOST`. The API bundle (`apps/api/dist`) includes its dependencies; it needs only `dist/` (and `drizzle/` for migrations).
 
+### Rollback API
+
+Do not roll the API back to a build older than the release that added the down-payment (DP) fields `depositAppliedIdr` and `depositRefundedIdr` (legend-vet9d), once any outlet has closed a day with a DP. The closed-day recap is a frozen snapshot, and its schema `endOfDayRecapSchema` in `packages/shared/src/pos/schemas.ts` is `z.strictObject`. An older API that does not know the new fields rejects that snapshot. If a rollback is unavoidable, roll forward with a fix instead.
+
 ## Docker images
 
 Build from the repository root. Each Dockerfile prunes the workspace with `turbo prune`, installs from the pruned lockfile, builds, and ships only the output:
