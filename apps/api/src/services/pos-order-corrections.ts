@@ -147,7 +147,8 @@ function voidDto(row: VoidRow): PosVoid {
 
 function refundDto(
   row: RefundRow,
-  gatewayRefunds?: PosRefund["gatewayRefunds"],
+  /** Unvalidated: `posRefundSchema` checks and brands it. */
+  gatewayRefunds?: readonly unknown[],
 ): PosRefund {
   return posRefundSchema.parse({
     id: row.id,

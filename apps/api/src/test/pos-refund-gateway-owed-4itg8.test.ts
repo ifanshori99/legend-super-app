@@ -26,7 +26,7 @@ import { db } from "../db/index.ts";
 import { withTenant } from "../db/tenant.ts";
 import { refundPosOrder } from "../services/pos-order-corrections";
 import { requestPosRefundGatewayPart } from "../services/pos-refund-gateway";
-import { agent, originHeader, signUp, verifySessionMfa } from "./helpers";
+import { agent, signUp, verifySessionMfa } from "./helpers";
 import {
   createIsolatedTenant,
   dropIsolatedTenant,
@@ -80,8 +80,6 @@ const intentIds: string[] = [];
 const linkIds: string[] = [];
 const orderUuids: string[] = [];
 const overrideUuids: string[] = [];
-
-const key = (prefix = "gw") => `${prefix}-${randomUUID()}`;
 
 const scope = () =>
   establishScopedTenantContext(
@@ -261,22 +259,6 @@ async function refundRows(intentId: string) {
   }>(
     "SELECT id, status, amount_idr::text AS amount, requested_by FROM payment_refunds WHERE tenant_id = $1 AND payment_intent_id = $2 ORDER BY created_at, id",
     [seededTenantId, intentId],
-  );
-  return rows;
-}
-
-async function auditCount(action: string, objectId: string) {
-  const { rows } = await owner.query<{ count: number }>(
-    "SELECT count(*)::int AS count FROM audit_logs WHERE tenant_id = $1 AND event->>'action' = $2 AND event->>'objectId' = $3",
-    [seededTenantId, action, objectId],
-  );
-  return rows[0]!.count;
-}
-
-async function gatewayKeys(posRefundId: string, intentId: string) {
-  const { rows } = await owner.query<{ key: string }>(
-    "SELECT key FROM payment_admin_idempotency WHERE tenant_id = $1 AND key = $2",
-    [seededTenantId, `pos-refund-gateway:${posRefundId}:${intentId}`],
   );
   return rows;
 }
@@ -668,7 +650,9 @@ describe("legend-4itg8 the list of POS gateway refund parts nobody paid", () => 
     await fileGatewayPart(sale, posRefundId, [gatewayLine(sale, 30_000)]);
     expect(await owedOf(posRefundId)).toHaveLength(1);
 
-    expect(await owedOf(posRefundId, otherFinance, otherTenant.hostname)).toEqual([]);
+    expect(
+      await owedOf(posRefundId, otherFinance, otherTenant.hostname),
+    ).toEqual([]);
     const elsewhere = await staff.client.get(
       `${LIST}?limit=100&outletId=${seededOutletB}`,
     );
