@@ -26,7 +26,6 @@ import { registerTestDevice } from "./device-seed";
 import {
   owner,
   seededOutletA,
-  seededOutletB,
   seededTenantId,
   staffWithRole,
   type Staff,
@@ -453,7 +452,6 @@ async function cashClose(amountIdr: number) {
   expect(proposed.status, JSON.stringify(proposed.body)).toBe(201);
   return { posRefundId, close: proposed.body.data as Close };
 }
-
 
 /** A cash_out recorded by hand (not by the manual close) with the given key. */
 async function manualCashOut(shiftId: string, idempotencyKey: string) {
