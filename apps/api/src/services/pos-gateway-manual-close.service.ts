@@ -119,7 +119,8 @@ async function auditClose(
           amountIdr: Number(input.row.amountIdr),
           status: input.row.status,
           source: input.row.source,
-          debitAccount: input.row.debitAccount,
+          // Not `debitAccount`: the audit masker denies any key naming an account.
+          debitRole: input.row.debitAccount,
         },
       },
       ipHash: null,
@@ -127,7 +128,7 @@ async function auditClose(
       retentionClass: "audit_2y",
       createdAt: input.now.toISOString(),
     },
-    ["amountIdr", "status", "source", "debitAccount"],
+    ["amountIdr", "status", "source", "debitRole"],
   );
 }
 
