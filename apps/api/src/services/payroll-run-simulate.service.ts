@@ -672,8 +672,12 @@ export async function simulatePayrollRunInTransaction(
     });
   // OPEN: lines without a tenant component (LEMBUR, RAPEL) are taxed under
   // the gross scheme (the employee bears the tax; never pays an allowance).
+  // A pool share is always gross scheme (legend-uqa8l): the employee bears the
+  // PPh 21, the outlet pays no tax allowance, whatever the tenant component says.
   const taxSchemeOf = (line: PayslipLine): TaxScheme =>
-    components.get(line.componentCode)?.taxScheme ?? "gross";
+    line.category === "service_charge"
+      ? "gross"
+      : (components.get(line.componentCode)?.taxScheme ?? "gross");
 
   const programmes: readonly BpjsTableType[] = isThr ? [] : policyProgrammes;
   const tableTypes: StatutoryTableType[] = [
@@ -829,6 +833,11 @@ export async function simulatePayrollRunInTransaction(
     // component of that category would have no loan behind it.
     if (gross.lines.some((l) => l.category === "loan_installment"))
       throw simulateUnsupported();
+    // Same for service charge (legend-uqa8l): only a pool share may be a
+    // service charge line. A component of that category on the employee would
+    // pay beside the pool share, so the run is refused instead.
+    if (gross.lines.some((l) => l.category === "service_charge"))
+      throw simulateUnsupported();
     const shareLines = sharesOf(member.id).map((share) =>
       serviceChargeLine(share, serviceChargeComponent),
     );
@@ -840,9 +849,12 @@ export async function simulatePayrollRunInTransaction(
       gross.netIdr,
       ...shareLines.map((l) => l.amountIdr),
     ]);
+    // A pool share is never a BPJS (or THR) base, whatever the tenant
+    // component says (CTO decision, legend-uqa8l: the rule that pays less).
     const sumFlag = (flag: "bpjsBase" | "thrBase") =>
       sumIdr(
         earnings
+          .filter((l) => l.category !== "service_charge")
           .filter((l) => components.get(l.componentCode)?.[flag] === true)
           .map((l) => l.amountIdr),
       );

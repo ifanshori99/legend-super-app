@@ -804,27 +804,29 @@ describe("service charge pool held by a payroll run", () => {
     expect(await runStatus(runId)).toBe("approved");
   });
 
-  it("[manual-line] an employee service_charge component refuses the simulation, with or without a pool", async () => {
-    const world = await makeWorld();
-    const emp = await makeEmployee(world);
-    const manual = await insertScComponent("gross", false, emp.id, 300_000);
-    try {
-      const alone = await draftRun(world);
-      const refusedAlone = await failureOf(simulateRun(alone));
-      expect(refusedAlone?.status).toBe(422);
-      expect(refusedAlone?.code).toBe("PAYROLL_RUN_SIMULATE_UNSUPPORTED");
-      expect(await runStatus(alone)).toBe("draft");
+  it.each([[false], [true]])(
+    "[manual-line] an employee service_charge component refuses the simulation (with a pool: %s)",
+    async (withPool) => {
+      const world = await makeWorld();
+      const emp = await makeEmployee(world);
+      const manual = await insertScComponent("gross", false, emp.id, 300_000);
+      try {
+        const runId = await draftRun(world);
+        if (withPool) {
+          const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
+          await distribute(poolId, runId);
+        }
 
-      const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
-      const withPool = await draftRun(world);
-      await distribute(poolId, withPool);
-      const refused = await failureOf(simulateRun(withPool));
-      expect(refused?.code).toBe("PAYROLL_RUN_SIMULATE_UNSUPPORTED");
-      expect(await runStatus(withPool)).toBe("draft");
-    } finally {
-      await dropComponent(manual);
-    }
-  });
+        const refused = await failureOf(simulateRun(runId));
+
+        expect(refused?.status).toBe(422);
+        expect(refused?.code).toBe("PAYROLL_RUN_SIMULATE_UNSUPPORTED");
+        expect(await runStatus(runId)).toBe("draft");
+      } finally {
+        await dropComponent(manual);
+      }
+    },
+  );
 
   it("[lock-unbacked-line] a service charge line no pool backs, or a share changed, is stale", () => {
     const poolId = randomUUID();

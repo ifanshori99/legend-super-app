@@ -111,8 +111,8 @@ const staleServiceCharge = () =>
   );
 
 /**
- * Lock-time proof: the pool-backed service charge lines of the stored slips
- * (lines with a pool as source) equal, per (pool, employee), the allocations of
+ * Lock-time proof: every service charge line of the stored slips is backed by
+ * a pool (a line without a pool source is stale) and they equal, per (pool, employee), the allocations of
  * the pools the run holds now. A pool handed over or let go after the
  * simulation, or a changed share, is 409 PAYROLL_RUN_RESULT_STALE before any
  * write, so the run never pays a pool twice, more than it holds, or not at all.
@@ -135,12 +135,15 @@ export function assertServiceChargeLinesMatchPools(
   const actual = new Map<string, number>();
   for (const slip of slips)
     for (const line of slip.lines)
-      if (line.category === "service_charge" && line.sourceId !== null)
+      if (line.category === "service_charge") {
+        // No source = a line no pool backs (a manual component): stale.
+        if (line.sourceId === null) throw staleServiceCharge();
         actual.set(
           key(line.sourceId, slip.employeeId),
           (actual.get(key(line.sourceId, slip.employeeId)) ?? 0) +
             line.amountIdr,
         );
+      }
   if (expected.size !== actual.size) throw staleServiceCharge();
   for (const [k, amount] of expected)
     if (actual.get(k) !== amount) throw staleServiceCharge();
