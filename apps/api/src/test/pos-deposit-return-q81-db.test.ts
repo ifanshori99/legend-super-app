@@ -784,15 +784,22 @@ async function depositSale(
         sessionId,
       ],
     );
-    await client.query(
-      `UPDATE pos_order_tenders SET amount_idr=$3, received_idr=$3
+    // A bill paid wholly by DP has no tender row (amount must be positive).
+    if (sale.paidIdr - depositIdr === 0)
+      await client.query(
+        `DELETE FROM pos_order_tenders WHERE tenant_id=$1 AND order_id=$2`,
+        [tenant.tenantId, ulidToUuid(sale.orderId as never)],
+      );
+    else
+      await client.query(
+        `UPDATE pos_order_tenders SET amount_idr=$3, received_idr=$3
       WHERE tenant_id=$1 AND order_id=$2`,
-      [
-        tenant.tenantId,
-        ulidToUuid(sale.orderId as never),
-        sale.paidIdr - depositIdr,
-      ],
-    );
+        [
+          tenant.tenantId,
+          ulidToUuid(sale.orderId as never),
+          sale.paidIdr - depositIdr,
+        ],
+      );
   });
   const paidAt = new Date().toISOString();
   const receiptEvent = eventEnvelopeSchema.parse({
@@ -1209,5 +1216,334 @@ describe("legend-77r0 Q81 original payment method", () => {
     expect(e.rows[0]?.lines).toEqual([
       { method: "bank_transfer", amountIdr: 25000 },
     ]);
+  });
+});
+
+// ---- legend-h90tc: returns of a DP-paid order never pay the guest more than
+// tender + DP minus earlier refunds ("jangan sampai rugi") ---------------------
+//
+// Assumptions (card text only, no wire spec for these cases):
+// - A bill fully paid by DP has no tender row; returning an item then pays Rp0
+//   through POS (lines: []) and gives the whole item value back to the DP
+//   payer's original intent (payment_refunds), and still emits order.refunded.
+// - When a request asks for more than the items are worth, the API may clamp or
+//   refuse; the test only demands that the total never exceeds the item value.
+// - Re-using an idempotency key with another body may replay the first refund
+//   or be refused; it may never create a second payout.
+// - A prior refund that leaves too little DP for a whole correction refuses the
+//   whole correction (same behaviour as Q81-09).
+// - The "struk" of a return is the refund response (tender part) plus the
+//   order.refunded event (tender + DP parts); the receipt document contract
+//   has no refund fields. The deposit journal is the order.refunded journal:
+//   Cr customer_deposit = the DP part, Cr cash_on_hand = the tender part.
+
+async function dpTotal(intentId: string) {
+  return (await dpRefunds(intentId)).reduce(
+    (sum, row) => sum + Number(row.amount_idr),
+    0,
+  );
+}
+async function tenderRefundTotal(orderId: string) {
+  return (await refundRows(orderId)).reduce((sum, row) => sum + row.amount, 0);
+}
+async function refundedEvents(orderId: string) {
+  const { rows } = await asOwnerTenant((client) =>
+    client.query<{ event: unknown }>(
+      `SELECT event FROM domain_event_outbox
+        WHERE tenant_id=$1 AND event->>'name'='order.refunded'
+          AND event->'payload'->>'orderId'=$2
+        ORDER BY event->>'occurredAt', id`,
+      [tenant.tenantId, orderId],
+    ),
+  );
+  return rows.map((row) => eventEnvelopeSchema.parse(row.event));
+}
+/** Deliver the sale journal, then every refund journal of the order; return the refund entries' role lines. */
+async function refundJournals(orderId: string) {
+  const deliver = async (
+    event: ReturnType<typeof eventEnvelopeSchema.parse>,
+  ) => {
+    // DB clock, not the application clock.
+    const { rows: clock } = await owner.query<{ now: Date }>("SELECT now()");
+    const result = await withTenant(db, tenantScope(), (tx) =>
+      deliverAutoJournalEvent(tenantScope(), event, tx, clock[0]!.now),
+    );
+    expect(result.status, JSON.stringify(result)).toMatch(/posted/);
+    return (result as { journalEntryId: string }).journalEntryId;
+  };
+  const { rows: paid } = await asOwnerTenant((client) =>
+    client.query<{ event: unknown }>(
+      `SELECT event FROM domain_event_outbox
+        WHERE tenant_id=$1 AND event->>'name'='order.paid'
+          AND event->'payload'->>'orderId'=$2`,
+      [tenant.tenantId, orderId],
+    ),
+  );
+  expect(paid, "setup: the sale emitted order.paid").toHaveLength(1);
+  await deliver(eventEnvelopeSchema.parse(paid[0]!.event));
+  const entries: { role: string; debit: number; credit: number }[][] = [];
+  for (const event of await refundedEvents(orderId)) {
+    const entryId = await deliver(event);
+    const { rows } = await asOwnerTenant((client) =>
+      client.query<{ role: string; debit: string; credit: string }>(
+        `SELECT am.role, sum(jl.debit_idr)::text AS debit, sum(jl.credit_idr)::text AS credit
+           FROM journal_lines jl
+           JOIN account_mappings am
+             ON am.tenant_id=jl.tenant_id AND am.account_id=jl.account_id
+          WHERE jl.tenant_id=$1 AND jl.entry_id=$2
+          GROUP BY am.role`,
+        [tenant.tenantId, entryId],
+      ),
+    );
+    entries.push(
+      rows.map((row) => ({
+        role: row.role,
+        debit: Number(row.debit),
+        credit: Number(row.credit),
+      })),
+    );
+  }
+  return entries;
+}
+const creditOf = (lines: { role: string; credit: number }[], role: string) =>
+  lines.find((line) => line.role === role)?.credit ?? 0;
+
+describe("legend-h90tc returns of a DP order: guest never gets more than tender + DP - earlier refunds", () => {
+  beforeAll(async () => {
+    for (const [role, code, name, type, group] of [
+      ["cash_on_hand", "1101", "Kas", "asset", "current_asset"],
+      ["sales_revenue", "4101", "Penjualan", "revenue", "revenue"],
+      ["sales_discount", "4102", "Diskon Penjualan", "revenue", "revenue"],
+      ["service_charge", "4103", "Service Charge", "revenue", "revenue"],
+      [
+        "tax_payable_pbjt",
+        "2104",
+        "Utang PBJT",
+        "liability",
+        "current_liability",
+      ],
+    ]) {
+      const accountId = randomUUID();
+      await owner.query(
+        `INSERT INTO chart_of_accounts (id,tenant_id,legal_entity_id,code,name,type,report_group)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [
+          accountId,
+          tenant.tenantId,
+          tenant.legalEntityId,
+          code,
+          name,
+          type,
+          group,
+        ],
+      );
+      await owner.query(
+        `INSERT INTO account_mappings (tenant_id,legal_entity_id,role,account_id)
+         VALUES ($1,$2,$3,$4)`,
+        [tenant.tenantId, tenant.legalEntityId, role, accountId],
+      );
+    }
+  });
+
+  it("h90tc-01: bill paid wholly by DP80k: returning item A pays Rp0 tender, 40k to the DP payer, emits order.refunded; both items exhaust exactly the DP and a third return is refused", async () => {
+    const sale = await depositSale(80_000, 80_000);
+    const first = await returnItem(sale, sale.itemA);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    expect(first.body.data.amountIdr).toBe(0);
+    expect(first.body.data.lines).toEqual([]);
+    expect(await dpRefunds(sale.intentId)).toMatchObject([
+      {
+        payment_intent_id: sale.intentId,
+        amount_idr: "40000",
+        status: "pending",
+      },
+    ]);
+    const second = await returnItem(sale, sale.itemB);
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    expect(await dpTotal(sale.intentId)).toBe(80_000);
+    expect(await tenderRefundTotal(sale.orderId)).toBe(0);
+    const events = await refundedEvents(sale.orderId);
+    expect(events.map((e) => e.payload)).toMatchObject([
+      {
+        amountIdr: 40_000,
+        refundCashIdr: 0,
+        refundGatewayIdr: 40_000,
+        lines: [],
+        depositLines: [{ method: "qris", amountIdr: 40_000 }],
+      },
+      { amountIdr: 40_000, refundGatewayIdr: 40_000 },
+    ]);
+    const third = await returnItem(sale, sale.itemA);
+    expect(third.status).toBeGreaterThanOrEqual(400);
+    expect(await dpTotal(sale.intentId)).toBe(80_000);
+  });
+
+  it("h90tc-02: asking for more than the item is worth never returns more than the item (and never more than the bill)", async () => {
+    const sale = await depositSale();
+    const first = await returnItem(sale, sale.itemA, 80_000);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    const afterOne =
+      (await tenderRefundTotal(sale.orderId)) + (await dpTotal(sale.intentId));
+    expect(afterOne).toBeLessThanOrEqual(40_000);
+    const second = await returnItem(sale, sale.itemB, 1_000_000);
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    const afterTwo =
+      (await tenderRefundTotal(sale.orderId)) + (await dpTotal(sale.intentId));
+    expect(afterTwo - afterOne).toBeLessThanOrEqual(40_000);
+    expect(afterTwo).toBeLessThanOrEqual(80_000);
+    expect(await dpTotal(sale.intentId)).toBeLessThanOrEqual(50_000);
+    expect(await tenderRefundTotal(sale.orderId)).toBeLessThanOrEqual(30_000);
+  });
+
+  it("h90tc-03: a second return of the same item with a different idempotency key is refused while another item is still returnable", async () => {
+    const sale = await depositSale();
+    const first = await returnItem(sale, sale.itemA);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    const again = await returnItem(sale, sale.itemA);
+    expect(again.status, JSON.stringify(again.body)).toBeGreaterThanOrEqual(
+      400,
+    );
+    expect(await dpRefunds(sale.intentId)).toHaveLength(1);
+    expect(await dpTotal(sale.intentId)).toBe(25_000);
+    expect(await tenderRefundTotal(sale.orderId)).toBe(15_000);
+    expect(await refundRows(sale.orderId)).toHaveLength(1);
+  });
+
+  it("h90tc-04: the same idempotency key reused for another item or amount never creates a second payout", async () => {
+    const sale = await depositSale();
+    const key = randomUUID();
+    const first = await pos().refund(
+      sale.orderId,
+      await refundBody(sale.orderId, {
+        amountIdr: 40_000,
+        items: [{ itemId: sale.itemA, quantity: 1 }],
+        idempotencyKey: key,
+      }),
+    );
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    const other = await pos().refund(
+      sale.orderId,
+      await refundBody(sale.orderId, {
+        amountIdr: 40_000,
+        items: [{ itemId: sale.itemB, quantity: 1 }],
+        idempotencyKey: key,
+      }),
+    );
+    // Either a replay of the first refund or a refusal; never a new payout.
+    if (other.status < 300) expect(other.body.data.id).toBe(first.body.data.id);
+    expect(await dpRefunds(sale.intentId)).toHaveLength(1);
+    expect(await dpTotal(sale.intentId)).toBe(25_000);
+    expect(await refundRows(sale.orderId)).toEqual([
+      { amount: 15_000, items: [{ itemId: sale.itemA, quantity: 1 }] },
+    ]);
+  });
+
+  it("h90tc-05: two simultaneous requests with the same key pay the DP payer and the tender once", async () => {
+    const sale = await depositSale();
+    const body = await refundBody(sale.orderId, {
+      amountIdr: 40_000,
+      items: [{ itemId: sale.itemA, quantity: 1 }],
+      idempotencyKey: randomUUID(),
+    });
+    const responses = await Promise.all([
+      pos().refund(sale.orderId, body),
+      pos().refund(sale.orderId, body),
+    ]);
+    const ok = responses.filter((r) => r.status === 201);
+    expect(ok.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(ok.map((r) => r.body.data.id)).size).toBe(1);
+    expect(await dpRefunds(sale.intentId)).toHaveLength(1);
+    expect(await dpTotal(sale.intentId)).toBe(25_000);
+    expect(await refundRows(sale.orderId)).toHaveLength(1);
+    expect(await refundedEvents(sale.orderId)).toHaveLength(1);
+  });
+
+  it("h90tc-06: DP already refunded 20k elsewhere: a return is refused 409 DP_REFUND_SOURCE_UNVERIFIED (CTO decision, fail closed) and leaves nothing behind", async () => {
+    const sale = await depositSale();
+    await asOwnerTenant((client) =>
+      client.query(
+        `INSERT INTO payment_refunds
+           (tenant_id,outlet_id,payment_intent_id,amount_idr,reason,status,requested_by)
+         VALUES ($1,$2,$3,20000,'Refund sebelumnya','pending',$4)`,
+        [tenant.tenantId, tenant.outletId, sale.intentId, cashier.userId],
+      ),
+    );
+    for (const item of [sale.itemA, sale.itemB]) {
+      const response = await returnItem(sale, item);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.error.code).toBe("DP_REFUND_SOURCE_UNVERIFIED");
+      expect(await dpTotal(sale.intentId)).toBe(20_000);
+      expect(await refundRows(sale.orderId)).toHaveLength(0);
+      expect(await refundedEvents(sale.orderId)).toHaveLength(0);
+    }
+  });
+
+  it("h90tc-07: receipt, event and deposit journal agree: tender part + DP part = the refund; Cr cash = tender part, Cr customer_deposit = DP part", async () => {
+    const sale = await depositSale();
+    const response = await returnItem(sale, sale.itemA);
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    const tenderPart = response.body.data.amountIdr as number;
+    const dpPart = await dpTotal(sale.intentId);
+    expect(tenderPart + dpPart).toBe(40_000);
+    const [event] = await refundedEvents(sale.orderId);
+    const payload = event!.payload as Record<string, unknown> & {
+      depositLines: { amountIdr: number }[];
+    };
+    expect(payload.amountIdr).toBe(tenderPart + dpPart);
+    expect(payload.refundCashIdr).toBe(tenderPart);
+    expect(
+      payload.depositLines.reduce((sum, line) => sum + line.amountIdr, 0),
+    ).toBe(dpPart);
+    const [journal] = await refundJournals(sale.orderId);
+    expect(creditOf(journal!, "cash_on_hand")).toBe(tenderPart);
+    expect(creditOf(journal!, "customer_deposit")).toBe(dpPart);
+    const debitOf = (role: string) =>
+      journal!.find((line) => line.role === role)?.debit ?? 0;
+    expect(debitOf("sales_revenue")).toBe(Number(payload.grossSalesIdr));
+    expect(creditOf(journal!, "sales_discount")).toBe(
+      Number(payload.discountIdr),
+    );
+    expect(debitOf("service_charge")).toBe(Number(payload.serviceChargeIdr));
+    expect(debitOf("tax_payable_pbjt")).toBe(Number(payload.pbjtIdr));
+    const debit = journal!.reduce((sum, line) => sum + line.debit, 0);
+    const credit = journal!.reduce((sum, line) => sum + line.credit, 0);
+    expect(debit).toBe(credit);
+  });
+
+  it("h90tc-08: after every item is returned the deposit journals credit exactly the DP paid, no more", async () => {
+    const sale = await depositSale();
+    for (const item of [sale.itemA, sale.itemB])
+      expect((await returnItem(sale, item)).status).toBe(201);
+    const journals = await refundJournals(sale.orderId);
+    expect(journals).toHaveLength(2);
+    expect(
+      journals.reduce(
+        (sum, lines) => sum + creditOf(lines, "customer_deposit"),
+        0,
+      ),
+    ).toBe(50_000);
+    expect(
+      journals.reduce((sum, lines) => sum + creditOf(lines, "cash_on_hand"), 0),
+    ).toBe(30_000);
+    expect(await dpTotal(sale.intentId)).toBe(50_000);
+    // Debit side: revenue reversed equals the gross of the refund events, and
+    // every journal balances (debits == credits).
+    const gross = (await refundedEvents(sale.orderId)).reduce(
+      (sum, event) =>
+        sum +
+        Number((event.payload as { grossSalesIdr: number }).grossSalesIdr),
+      0,
+    );
+    expect(
+      journals.reduce(
+        (sum, lines) =>
+          sum + (lines.find((l) => l.role === "sales_revenue")?.debit ?? 0),
+        0,
+      ),
+    ).toBe(gross);
+    for (const lines of journals)
+      expect(lines.reduce((t, l) => t + l.debit, 0)).toBe(
+        lines.reduce((t, l) => t + l.credit, 0),
+      );
   });
 });
