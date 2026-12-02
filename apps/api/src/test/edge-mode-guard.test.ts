@@ -316,6 +316,10 @@ describe("legend-zinn edge allowlist for /api/auth and /api/outlets", () => {
       ["post", "/api/wfc/claims"],
       ["get", `/api/wfc/claims/${OUTLET}`],
       ["post", `/api/wfc/claims/${OUTLET}/payment`],
+      // Brief 1270 W5: staff check-in, today's list, no-show release.
+      ["get", `/api/wfc/staff/today?outletId=${OUTLET}`],
+      ["post", `/api/wfc/staff/claims/${OUTLET}/check-in`],
+      ["post", `/api/wfc/staff/claims/${OUTLET}/no-show`],
     ] as const) {
       expect(classifyApiPath(path, method.toUpperCase()), path).toBe(
         "cloud_only",
