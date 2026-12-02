@@ -1506,7 +1506,7 @@ export const DEAD_LETTERED_RECEIPT_BOUND_MS = 3 * 24 * 60 * 60 * 1000;
 /**
  * Throws AutoJournalReceiptDeadLettered when a pending intent's payment.paid
  * is held back by a dead letter older than the bound (the head of the intent's
- * undelivered events, see below). A live (ready/queued) head, a young dead
+ * undelivered events, see below; the bound is read on the DB clock). A live (ready/queued) head, a young dead
  * letter, or a receipt parked retryable (no outbox row) keeps the plain wait.
  * legend-v9bfj: a fund receipt (payment.funds_unallocated, aggregate = the
  * fund) is judged the same way; `ids` are then fund ids.
@@ -1523,7 +1523,9 @@ async function assertNotDeadLettered(
       sequence: domainEventOutbox.sequence,
       name: sql<string>`${domainEventOutbox.event}->>'name'`,
       dispatchState: domainEventOutbox.dispatchState,
-      deadLetteredAt: domainEventOutbox.deadLetteredAt,
+      // legend-mz37z: judged on the DB clock (dead_lettered_at is written by
+      // it), never on the application clock.
+      pastBound: sql<boolean>`${domainEventOutbox.deadLetteredAt} <= now() - make_interval(secs => ${DEAD_LETTERED_RECEIPT_BOUND_MS / 1000})`,
     })
     .from(domainEventOutbox)
     .where(
@@ -1535,7 +1537,6 @@ async function assertNotDeadLettered(
         inArray(domainEventOutbox.aggregateId, [...intentIds]),
       ),
     );
-  const cutoff = Date.now() - DEAD_LETTERED_RECEIPT_BOUND_MS;
   for (const intentId of intentIds) {
     const own = rows
       .filter((row) => row.intentId === intentId)
@@ -1548,8 +1549,7 @@ async function assertNotDeadLettered(
       head !== undefined &&
       own.some((row) => row.name === receiptEvent) &&
       head.dispatchState === "dead" &&
-      head.deadLetteredAt !== null &&
-      head.deadLetteredAt.getTime() <= cutoff
+      head.pastBound === true
     )
       throw new AutoJournalReceiptDeadLettered(
         "Gateway receipt is dead-lettered; replay it or book the sale by hand",
@@ -3393,10 +3393,16 @@ export async function autoJournalFactOf(
         unallocatedFundId: null,
       });
       const backingState = await backingStateOf(tx, tenantId, backing);
-      if (backingState === "pending")
+      if (backingState === "pending") {
+        // legend-1b4g7: like a sale or a payout, a provider refund stops
+        // waiting on a receipt that sat dead-lettered past the bound (parked
+        // non-retryable, released when the receipt is replayed and posts).
+        if (backing.kind === "intent")
+          await assertNotDeadLettered(tx, tenantId, [backing.intentId]);
         throw new AutoJournalReceiptPending(
           "Receipt behind a provider refund is not booked yet",
         );
+      }
       if (backingState === "none")
         throw new AutoJournalReceiptMissing(
           "Receipt behind a provider refund will never be booked",
