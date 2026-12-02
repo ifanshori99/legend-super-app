@@ -1819,6 +1819,8 @@ describe("F19 order.paid cutover guard for gateway tenders with an intent", () =
       failed: 0,
     });
     expect(await balanceOf(world, "customer_deposit")).toBe(0);
+    // The fund receipt and the payout: booked once each.
+    expect(await journalCount(world)).toBe(2);
   });
 
   it("AJ-CUTOVER-05 a receipt parked non-retryable does not hold the sale", async () => {
