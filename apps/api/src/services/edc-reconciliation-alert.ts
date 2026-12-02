@@ -12,6 +12,9 @@
 //   Jakarta), grouped in SQL; groups already alerted are skipped there, before
 //   the limit, so an old backlog never hides a newer group.
 //
+// - ecr missing (wasr7.33): an approved ECR sale that backs a live tender has
+//   no bank settlement line after a day; see alertEcrApprovedWithoutSettlement.
+//
 // Alert ids are uuids derived from a stable key (sha256 for a mismatch, md5
 // in SQL for an overdue group so the query can skip it), so the notification
 // consumer (notification_outbox, ON CONFLICT DO NOTHING) sends each once.
@@ -32,6 +35,7 @@ export const EDC_RECONCILIATION_OVERDUE_MS = 24 * 60 * 60 * 1000;
 /** Groups (shift, due day) alerted per run; the rest wait for the next run. */
 const OVERDUE_GROUP_LIMIT = 100;
 const OVERDUE_EVENT = "pos_shift.edc_reconciliation_overdue";
+const ECR_MISSING_EVENT = "edc_transaction.ecr_settlement_missing";
 
 function alertUlid(key: readonly string[]): string {
   const hex = createHash("sha256")
@@ -287,6 +291,156 @@ export async function alertOverdueEdcReconciliation(
       logger.warn(
         { err, tenantId, shiftId: group.shift_id },
         "EDC reconciliation overdue alert failed",
+      );
+    }
+  }
+  return result;
+}
+
+type MissingSettlementGroup = {
+  alert_uuid: string;
+  outlet_id: string;
+  due_date: string;
+  imported: boolean;
+  row_count: number;
+  total_idr: string;
+  sale_ids: string;
+};
+
+/**
+ * legend-wasr7.33 (second opinion 1273 P3 3): the only proof that an ECR sale
+ * was approved is the tablet's answer, so an approved ECR sale that backs a
+ * live tender and has no matched bank settlement line (an `edc_settlement_rows`
+ * line with status matched; the import decided terminal, RRN and amount; a
+ * mismatch line does not close it) more than a day after the cloud first saw
+ * it (never the tablet's own clock) warns the outlet supervisors and
+ * owners, whether or not the "perlu dicek" flag is still set. Two texts: the
+ * outlet imported a settlement since the sale (the bank did not list it) or
+ * did not (the settlement is not imported yet). One alert per (outlet, due
+ * day, text, set of sales): a rerun is a no-op, a new late sale alerts again.
+ * The H+1 cut is the database clock. Alert only: no money, tender or flag
+ * changes. Never throws.
+ */
+export async function alertEcrApprovedWithoutSettlement(
+  context: ScopedTenantContext,
+  now: Date = new Date(),
+): Promise<EdcOverdueAlertResult> {
+  const tenantId = context.tenant.tenantId;
+  const result: EdcOverdueAlertResult = { shifts: 0, rows: 0 };
+  let groups: MissingSettlementGroup[];
+  try {
+    groups = await withTenant(db, context, async (tx) => {
+      const found = await tx.execute<MissingSettlementGroup>(sql`
+        WITH missing AS (
+          SELECT e.id, e.outlet_id, e.amount_idr, s.seen_at AS created_at,
+                 to_char(((s.seen_at + interval '24 hours')
+                            AT TIME ZONE 'Asia/Jakarta')::date, 'YYYY-MM-DD') AS due_date,
+                 EXISTS (
+                   SELECT 1 FROM edc_settlement_files f
+                   WHERE f.tenant_id = e.tenant_id
+                     AND f.outlet_id = e.outlet_id
+                     AND f.bank = e.bank
+                     AND f.created_at >= s.seen_at
+                 ) AS imported
+          FROM edc_transactions e
+          -- An edge row's created_at is the tablet's own clock (a forged
+          -- future time must not hide the sale): age counts from the first
+          -- time the cloud received it (edge_edc_ingests.created_at, set by
+          -- the database and never updated); LEAST ignores a missing ingest.
+          LEFT JOIN edge_edc_ingests i
+            ON i.tenant_id = e.tenant_id AND i.transaction_id = e.id
+          CROSS JOIN LATERAL (
+            SELECT LEAST(e.created_at, i.created_at) AS seen_at
+          ) s
+          WHERE e.tenant_id = ${tenantId}::uuid
+            AND e.type = 'sale'
+            AND e.mode = 'ecr'
+            AND e.status = 'approved'
+            AND s.seen_at <= now() - interval '24 hours'
+            AND EXISTS (
+              SELECT 1 FROM pos_order_tenders t
+              WHERE t.tenant_id = e.tenant_id
+                AND t.edc_transaction_id = e.id
+                AND t.status NOT IN ('voided', 'failed')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM edc_settlement_rows r
+              WHERE r.tenant_id = e.tenant_id
+                AND r.matched_edc_transaction_id = e.id
+                AND r.match_status = 'matched'
+            )
+        )
+        , grouped AS (
+          SELECT md5(concat_ws(':', ${ECR_MISSING_EVENT}::text, ${tenantId}::text,
+                               outlet_id::text, due_date, imported::text,
+                               string_agg(id::text, ',' ORDER BY id)))::uuid AS alert_uuid,
+                 outlet_id, due_date, imported,
+                 count(*)::int AS row_count, sum(amount_idr) AS total_idr,
+                 string_agg(id::text, ',' ORDER BY id) AS sale_ids,
+                 min(created_at) AS oldest
+          FROM missing
+          GROUP BY outlet_id, due_date, imported
+        )
+        SELECT g.alert_uuid::text AS alert_uuid, g.outlet_id::text AS outlet_id,
+               g.due_date, g.imported, g.row_count, g.total_idr::text AS total_idr,
+               g.sale_ids
+        FROM grouped g
+        WHERE NOT EXISTS (
+          SELECT 1 FROM notification_outbox n
+          WHERE n.tenant_id = ${tenantId}::uuid AND n.source_event_id = g.alert_uuid
+        )
+        ORDER BY g.oldest ASC
+        LIMIT ${OVERDUE_GROUP_LIMIT}
+      `);
+      return found.rows;
+    });
+  } catch (err) {
+    logger.warn({ err, tenantId }, "EDC ECR missing settlement query failed");
+    return result;
+  }
+  for (const group of groups) {
+    const id = uuidToUlid(group.alert_uuid);
+    try {
+      await withTenant(db, context, (tx) =>
+        notifyOutletSupervisors(
+          tx,
+          context,
+          {
+            tenantId,
+            outletId: outletIdSchema.parse(group.outlet_id),
+            category: "operational_anomaly",
+            alsoOwners: true,
+            recordEmpty: true,
+            id,
+            eventName: ECR_MISSING_EVENT,
+            aggregateType: "edc_transaction",
+            aggregateId: id,
+            payload: {
+              outletId: group.outlet_id,
+              dueDate: group.due_date,
+              imported: group.imported ? "yes" : "no",
+              count: String(group.row_count),
+              totalIdr: group.total_idr,
+              // Payload values are short strings: the first ids are enough to
+              // find the rows; the rest are in the same reconciliation view.
+              edcTransactionIds: group.sale_ids.slice(0, 400),
+            },
+            title: group.imported
+              ? "EDC ECR tidak ada di laporan bank"
+              : "Settlement EDC belum diimpor",
+            body: group.imported
+              ? `${group.row_count} pembayaran EDC (${rupiah(Number(group.total_idr))}) tercatat disetujui lebih dari 1 hari lalu, tetapi tidak ada di laporan settlement bank. Periksa slip dan laporan bank; uang tidak diubah otomatis.`
+              : `${group.row_count} pembayaran EDC (${rupiah(Number(group.total_idr))}) tercatat disetujui lebih dari 1 hari lalu, tetapi settlement belum diimpor. Impor laporan settlement bank outlet ini lalu periksa hasilnya.`,
+          },
+          now,
+        ),
+      );
+      result.shifts += 1;
+      result.rows += group.row_count;
+    } catch (err) {
+      logger.warn(
+        { err, tenantId, outletId: group.outlet_id },
+        "EDC ECR missing settlement alert failed",
       );
     }
   }
