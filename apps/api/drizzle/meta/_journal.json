@@ -3785,7 +3785,7 @@
     {
       "idx": 554,
       "version": "7",
-      "when": 1796220888227,
+      "when": 1796221394573,
       "tag": "0554_pos_gateway_manual_close_shift_pin",
       "breakpoints": true
     }

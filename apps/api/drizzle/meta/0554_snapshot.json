@@ -1,5 +1,5 @@
 {
-  "id": "1a35c371-66c2-4ea6-9bc2-4f753701c01d",
+  "id": "6aceaae3-bf6c-46e3-92c0-51910d222b72",
   "prevId": "da680868-9255-42b4-906b-b5602decb879",
   "version": "7",
   "dialect": "postgresql",
@@ -69603,6 +69603,28 @@
         }
       },
       "indexes": {
+        "cash_movements_pos_gateway_close_key_idx": {
+          "name": "cash_movements_pos_gateway_close_key_idx",
+          "columns": [
+            {
+              "expression": "tenant_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "idempotency_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"cash_movements\".\"idempotency_key\" LIKE 'pos-gateway-close:%'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "cash_movements_shift_idx": {
           "name": "cash_movements_shift_idx",
           "columns": [

@@ -425,6 +425,11 @@ export const cashMovements = pgTable(
       columns: [table.tenantId, table.outletId],
       foreignColumns: [outlets.tenantId, outlets.id],
     }),
+    // legend-dfkgi: the manual-close key lookup across shifts
+    // (pos-gateway-manual-close.service payFromShift).
+    index("cash_movements_pos_gateway_close_key_idx")
+      .on(table.tenantId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} LIKE 'pos-gateway-close:%'`),
     index("cash_movements_shift_idx").on(
       table.tenantId,
       table.shiftId,
