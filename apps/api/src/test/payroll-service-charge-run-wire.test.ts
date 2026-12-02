@@ -1,18 +1,21 @@
-// Service charge pool vs payroll run (bead legend-tz9hb; second opinion 1227
-// item 4; founder rule "jangan sampai rugi"). Distributing a pool only records
-// `payroll_run_id`; the pool money is not in any payslip or run total yet.
+// Service charge pool vs payroll run (beads legend-tz9hb, legend-uqa8l; second
+// opinion 1227 item 4; founder rule "jangan sampai rugi"). Distributing a pool
+// records `payroll_run_id`; simulate turns each share into a taxable slip line.
 //
 // RULES UNDER TEST
-//  1. [simulate-guard] a run that holds a distributed pool is refused at
-//     simulate (409 PAYROLL_SERVICE_CHARGE_NOT_WIRED); the run stays draft.
-//     A run of another entity, with no pool, still simulates.
-//  2. [lock-guard] an approved run that holds a distributed pool is refused at
-//     lock (same code); the run stays approved, nothing is paid.
-//  3. [reversal-restores] approving the reversal of a run that holds a
-//     distributed pool sets the pool back to approved with a NULL run, exactly
-//     once; the shares are untouched and still add up to the pool; a repeat
-//     restore changes nothing; the pool can then be distributed once more
-//     (to one run only), so it is never paid twice.
+//  1. [simulate-wires] a run holding a distributed pool simulates; the run
+//     totals carry exactly the pool as service charge (never more), it is in
+//     gross, and PPh 21 is higher than the same employee's without the pool.
+//  2. [simulate-twice] simulating again gives the same totals (no double).
+//  3. [share-split] two shares add up to the pool; each is a slip line.
+//  4. [excluded] a share of someone outside the run refuses the simulation
+//     (409) and a release lets the run simulate; a frozen run refuses release.
+//  5. [lock-pays-once] lock succeeds, the pool stays distributed on its run;
+//     a pool handed over after the simulation makes lock stale (409), nothing
+//     locks.
+//  6. [reversal-restores] reversal of a locked run that carries a pool sets
+//     the pool back to approved with a NULL run, exactly once; the shares are
+//     untouched; it can be distributed again, to one run only.
 import { randomUUID } from "node:crypto";
 import { Writable } from "node:stream";
 import { Pool, type PoolClient } from "pg";
@@ -294,8 +297,14 @@ async function makeOutlet(world: World): Promise<string> {
 
 const POOL_IDR = 1_000_001;
 
-/** An approved pool covering NOV, one share equal to the whole pool. */
-async function approvedPool(world: World, emp: Emp): Promise<string> {
+type Share = { emp: Emp; amount: number };
+
+/** An approved pool covering NOV; its amount is the sum of the shares. */
+async function approvedPool(
+  world: World,
+  shares: Share[] = [],
+): Promise<string> {
+  const total = shares.reduce((sum, share) => sum + share.amount, 0);
   const outletId = await makeOutlet(world);
   const poolId = randomUUID();
   createdPools.push(poolId);
@@ -310,7 +319,7 @@ async function approvedPool(world: World, emp: Emp): Promise<string> {
         outletId,
         NOV.periodStart,
         NOV.periodEnd,
-        POOL_IDR,
+        total,
         JSON.stringify({
           method: "points",
           minAttendanceDays: 0,
@@ -318,12 +327,13 @@ async function approvedPool(world: World, emp: Emp): Promise<string> {
         }),
       ],
     );
-    await conn.query(
-      `INSERT INTO service_charge_allocations
-         (tenant_id, pool_id, employee_id, points, attendance_days, weight, amount_idr)
-       VALUES ($1, $2, $3, '1.0000', 20, 1, $4)`,
-      [tenant.id, poolId, emp.id, POOL_IDR],
-    );
+    for (const share of shares)
+      await conn.query(
+        `INSERT INTO service_charge_allocations
+           (tenant_id, pool_id, employee_id, points, attendance_days, weight, amount_idr)
+         VALUES ($1, $2, $3, '1.0000', 20, 1, $4)`,
+        [tenant.id, poolId, share.emp.id, share.amount],
+      );
     await conn.query(
       `UPDATE service_charge_pools SET status = 'calculated' WHERE id = $1`,
       [poolId],
@@ -455,70 +465,182 @@ afterAll(async () => {
   await owner.end();
 });
 
-const NOT_WIRED = "PAYROLL_SERVICE_CHARGE_NOT_WIRED";
+async function runTotals(runId: string) {
+  const row = await scalar(
+    "SELECT totals FROM payroll_runs WHERE tenant_id = $1 AND id = $2",
+    [tenant.id, runId],
+  );
+  return row.totals as {
+    grossIdr: number;
+    pph21WithheldIdr: number;
+    serviceChargeIdr: number;
+    netIdr: number;
+  };
+}
+
+async function release(poolId: string) {
+  const service = await import("../services/payroll-service-charge.service.ts");
+  return service.releaseServiceChargePoolFromRun(
+    tenantScope(),
+    requesterId,
+    poolId,
+  );
+}
+
+/** A locked run that carries one pool of POOL_IDR for one employee. */
+async function lockedRunWithPool() {
+  const world = await makeWorld();
+  const emp = await makeEmployee(world);
+  const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
+  const runId = await draftRun(world);
+  await distribute(poolId, runId);
+  await simulateRun(runId);
+  await asTenant((conn) => approveSimulatedRun(conn, runId));
+  await lockRun(runId);
+  return { world, emp, poolId, runId };
+}
 
 describe("service charge pool held by a payroll run", () => {
-  it("[simulate-guard] a draft run holding a distributed pool is not simulated; another run still is", async () => {
+  it("[simulate-wires] the share is in the run totals, in gross and in PPh 21; never above the pool", async () => {
     const world = await makeWorld();
     const emp = await makeEmployee(world);
-    const poolId = await approvedPool(world, emp);
+    const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
+    const runId = await draftRun(world);
+    await distribute(poolId, runId);
+
+    await simulateRun(runId);
+
+    expect(await runStatus(runId)).toBe("simulated");
+    const withPool = await runTotals(runId);
+    expect(withPool.serviceChargeIdr).toBe(POOL_IDR);
+
+    // The same employee and salary in another entity, without a pool.
+    const otherWorld = await makeWorld();
+    await makeEmployee(otherWorld);
+    const otherRun = await draftRun(otherWorld);
+    await simulateRun(otherRun);
+    const without = await runTotals(otherRun);
+    expect(without.serviceChargeIdr).toBe(0);
+    expect(withPool.grossIdr - without.grossIdr).toBe(POOL_IDR);
+    expect(withPool.pph21WithheldIdr).toBeGreaterThan(without.pph21WithheldIdr);
+    // Employee net grows by less than the pool (tax is withheld).
+    expect(withPool.netIdr - without.netIdr).toBeGreaterThan(0);
+    expect(withPool.netIdr - without.netIdr).toBeLessThanOrEqual(POOL_IDR);
+    const pool = await poolRow(poolId);
+    expect(pool.status).toBe("distributed");
+    expect(pool.payroll_run_id).toBe(runId);
+  });
+
+  it("[simulate-twice] simulating again does not count the pool twice", async () => {
+    const world = await makeWorld();
+    const emp = await makeEmployee(world);
+    const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
+    const runId = await draftRun(world);
+    await distribute(poolId, runId);
+
+    await simulateRun(runId);
+    const first = await runTotals(runId);
+    await simulateRun(runId);
+    const second = await runTotals(runId);
+
+    expect(second).toEqual(first);
+    expect(second.serviceChargeIdr).toBe(POOL_IDR);
+  });
+
+  it("[share-split] two shares add up to the pool, no more", async () => {
+    const world = await makeWorld();
+    const a = await makeEmployee(world);
+    const b = await makeEmployee(world);
+    const poolId = await approvedPool(world, [
+      { emp: a, amount: 600_000 },
+      { emp: b, amount: 400_001 },
+    ]);
+    const runId = await draftRun(world);
+    await distribute(poolId, runId);
+
+    await simulateRun(runId);
+
+    const totals = await runTotals(runId);
+    expect(totals.serviceChargeIdr).toBe(1_000_001);
+    const pool = await poolRow(poolId);
+    expect(BigInt(pool.shares)).toBe(BigInt(totals.serviceChargeIdr));
+  });
+
+  it("[excluded] a share of someone outside the run refuses the simulation; release lets the run simulate; a frozen run cannot release", async () => {
+    const world = await makeWorld();
+    await makeEmployee(world);
+    const otherWorld = await makeWorld();
+    const stranger = await makeEmployee(otherWorld);
+    const poolId = await approvedPool(world, [
+      { emp: stranger, amount: POOL_IDR },
+    ]);
     const runId = await draftRun(world);
     await distribute(poolId, runId);
 
     const error = await failureOf(simulateRun(runId));
 
     expect(error?.status).toBe(409);
-    expect(error?.code).toBe(NOT_WIRED);
+    expect(error?.code).toBe("PAYROLL_SERVICE_CHARGE_EMPLOYEE_EXCLUDED");
     expect(await runStatus(runId)).toBe("draft");
+
+    const released = await release(poolId);
+    expect(released.status).toBe("approved");
+    expect(released.payrollRunId).toBeNull();
+    await simulateRun(runId);
+    expect((await runTotals(runId)).serviceChargeIdr).toBe(0);
+
+    // Frozen run: the pool stays (the way out is the reversal).
+    const locked = await lockedRunWithPool();
+    const frozen = await failureOf(release(locked.poolId));
+    expect(frozen?.code).toBe("PAYROLL_RUN_FROZEN");
+    expect((await poolRow(locked.poolId)).status).toBe("distributed");
+    // A pool nobody holds cannot be released.
+    const idle = await failureOf(release(poolId));
+    expect(idle?.code).toBe("PAYROLL_INVALID_TRANSITION");
+  });
+
+  it("[lock-pays-once] lock keeps the pool on its run; a pool handed over after the simulation makes lock stale", async () => {
+    const { poolId, runId } = await lockedRunWithPool();
+    expect(await runStatus(runId)).toBe("locked");
     const pool = await poolRow(poolId);
     expect(pool.status).toBe("distributed");
     expect(pool.payroll_run_id).toBe(runId);
-    expect(BigInt(pool.shares)).toBe(BigInt(POOL_IDR));
+    expect((await runTotals(runId)).serviceChargeIdr).toBe(POOL_IDR);
 
-    // A run without a pool (own entity) is not blocked by it.
-    const otherWorld = await makeWorld();
-    await makeEmployee(otherWorld);
-    const otherRun = await draftRun(otherWorld);
-    await simulateRun(otherRun);
-    expect(await runStatus(otherRun)).toBe("simulated");
-  });
-
-  it("[lock-guard] an approved run holding a distributed pool is not locked", async () => {
+    // A second pool lands on a simulated run after the simulation.
     const world = await makeWorld();
     const emp = await makeEmployee(world);
-    const poolId = await approvedPool(world, emp);
+    const run = await draftRun(world);
+    await simulateRun(run);
+    const late = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
+    await distribute(late, run);
+    await asTenant((conn) => approveSimulatedRun(conn, run));
+
+    const error = await failureOf(lockRun(run));
+
+    expect(error?.status).toBe(409);
+    expect(error?.code).toBe("PAYROLL_RUN_RESULT_STALE");
+    expect(await runStatus(run)).toBe("approved");
+  });
+
+  it("[lock-stale-release] a pool released after the simulation makes lock stale, so a share is not paid without its pool", async () => {
+    const world = await makeWorld();
+    const emp = await makeEmployee(world);
+    const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
     const runId = await draftRun(world);
-    await simulateRun(runId);
     await distribute(poolId, runId);
+    await simulateRun(runId);
+    await release(poolId);
     await asTenant((conn) => approveSimulatedRun(conn, runId));
-    expect(await runStatus(runId)).toBe("approved");
 
     const error = await failureOf(lockRun(runId));
 
-    expect(error?.status).toBe(409);
-    expect(error?.code).toBe(NOT_WIRED);
+    expect(error?.code).toBe("PAYROLL_RUN_RESULT_STALE");
     expect(await runStatus(runId)).toBe("approved");
-    expect((await poolRow(poolId)).status).toBe("distributed");
   });
 
   it("[reversal-restores] reversal puts the pool back to approved once; it can be distributed again, to one run only", async () => {
-    const world = await makeWorld();
-    const emp = await makeEmployee(world);
-    const poolId = await approvedPool(world, emp);
-    const runId = await draftRun(world);
-    await simulateRun(runId);
-    await asTenant((conn) => approveSimulatedRun(conn, runId));
-    await lockRun(runId);
-    expect(await runStatus(runId)).toBe("locked");
-    // The pool reached this run without the guards (defence in depth): the
-    // reversal must still release it.
-    await asTenant((conn) =>
-      conn.query(
-        `UPDATE service_charge_pools SET status = 'distributed', payroll_run_id = $2
-          WHERE id = $1`,
-        [poolId, runId],
-      ),
-    );
+    const { world, poolId, runId } = await lockedRunWithPool();
 
     await requestReversal(runId);
     await decideReversal(runId);
