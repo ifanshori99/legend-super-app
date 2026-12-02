@@ -153,6 +153,11 @@ async function ownOwed(
  * The POS refunds taken into account are those of the same order and those
  * that released DP from this intent, so one person's refund is never spent
  * twice among them.
+ * The cache is keyed per intent and relies on the rule that one POS intent
+ * pays one order, except DP (`pos-order-payment.ts:691`). If a bill can later
+ * be split or merged so that two orders share an intent, this set must be
+ * built from ALL POS refunds whose `lines` name that intent, or one person's
+ * refund could be spent twice.
  */
 async function coveredByPeople(
   tx: Tx,
