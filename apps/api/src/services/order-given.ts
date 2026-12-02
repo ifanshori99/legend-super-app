@@ -258,7 +258,7 @@ export async function orderGivenOf(
                         WHERE t.tenant_id = ${tenantId}
                           AND t.order_id = ${orderUuid}::uuid
                           AND t.status = 'captured'
-                          AND t.method <> 'points'
+                          AND t.method NOT IN ('points', 'wfc_credit')
                         GROUP BY t.payment_intent_id) s
                  LEFT JOIN payment_intents i
                    ON i.tenant_id = ${tenantId} AND i.id = s.payment_intent_id)
@@ -578,7 +578,7 @@ export async function assertNothingBackThroughProvider(
      WHERE t.tenant_id = ${tenantId}
        AND t.order_id = ${ulidToUuid(orderId)}::uuid
        AND t.status = 'captured'
-       AND t.method <> 'points'
+       AND t.method NOT IN ('points', 'wfc_credit')
   `);
   const nonPointsPaid = Number(String(tenders.rows[0]?.amount ?? "0"));
   const given = await orderGivenOf(tx, tenantId, orderId);

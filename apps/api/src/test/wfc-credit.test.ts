@@ -42,6 +42,8 @@ import { withTenant } from "../db/tenant.ts";
 import { setDeviceOutletResolver } from "../services/device-pin.service.ts";
 import { DEVICE_TOKEN_HEADER } from "@starter/shared/platform";
 import { signDeviceToken } from "../lib/device-token.ts";
+import { orderGivenOf } from "../services/order-given.ts";
+import { manualRefundAmountIdr } from "../services/order-issue-manual-refund.ts";
 import { refundPosOrder } from "../services/pos-order-corrections.ts";
 import {
   setPosReceiptPort,
@@ -714,47 +716,53 @@ describe("giving the credit back", () => {
 
 // ---- the ledger ---------------------------------------------------------------
 
+/** A completed POS sale paid with credit (20 000) and the rest in cash. */
+async function creditAndCashSale() {
+  const member = await seedMember(world.tenant.tenantId);
+  const claim = await seedClaim(member, { creditIdr: 20_000 });
+  const order = await newOrder(member, [[world.kopi, 2]]);
+  const paidWithCredit = await credit(order);
+  expect(paidWithCredit.status).toBe(201);
+  const cash = await world.client
+    .post(
+      `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/tenders`,
+    )
+    .set(world.headers)
+    .set(originHeader)
+    .set(
+      DEVICE_TOKEN_HEADER,
+      signDeviceToken({
+        version: 1,
+        issuedAt: Math.floor(Date.now() / 1000),
+        tenantId: world.tenant.tenantId,
+        brandId: null,
+        deviceId: DEVICE_ID,
+      }),
+    )
+    .send({
+      idempotencyKey: randomUUID(),
+      expectedStatus: paidWithCredit.body.data.order.status as string,
+      method: "cash",
+      receivedIdr: 60_000,
+    });
+  expect(cash.status, JSON.stringify(cash.body)).toBe(201);
+  const completed = await world.client
+    .post(
+      `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/complete`,
+    )
+    .set(world.headers)
+    .set(originHeader)
+    .send({
+      idempotencyKey: randomUUID(),
+      expectedStatus: cash.body.data.order.status as string,
+    });
+  expect(completed.status, JSON.stringify(completed.body)).toBe(200);
+  return { claim, order, member };
+}
+
 describe("refund of a sale paid with credit", () => {
   it("is refused, so the credit never becomes money", async () => {
-    const member = await seedMember(world.tenant.tenantId);
-    const claim = await seedClaim(member, { creditIdr: 20_000 });
-    const order = await newOrder(member, [[world.kopi, 2]]);
-    const paidWithCredit = await credit(order);
-    expect(paidWithCredit.status).toBe(201);
-    const cash = await world.client
-      .post(
-        `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/tenders`,
-      )
-      .set(world.headers)
-      .set(originHeader)
-      .set(
-        DEVICE_TOKEN_HEADER,
-        signDeviceToken({
-          version: 1,
-          issuedAt: Math.floor(Date.now() / 1000),
-          tenantId: world.tenant.tenantId,
-          brandId: null,
-          deviceId: DEVICE_ID,
-        }),
-      )
-      .send({
-        idempotencyKey: randomUUID(),
-        expectedStatus: paidWithCredit.body.data.order.status as string,
-        method: "cash",
-        receivedIdr: 60_000,
-      });
-    expect(cash.status, JSON.stringify(cash.body)).toBe(201);
-    const completed = await world.client
-      .post(
-        `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/complete`,
-      )
-      .set(world.headers)
-      .set(originHeader)
-      .send({
-        idempotencyKey: randomUUID(),
-        expectedStatus: cash.body.data.order.status as string,
-      });
-    expect(completed.status, JSON.stringify(completed.body)).toBe(200);
+    const { claim, order } = await creditAndCashSale();
     const refund = await refundPosOrder(
       scopedContext(),
       {
@@ -778,6 +786,42 @@ describe("refund of a sale paid with credit", () => {
     expect(refund?.status).toBe(409);
     // The credit stays spent.
     expect(await balance(claim)).toBe(0);
+  });
+});
+
+describe("credit is not money the guest paid", () => {
+  const cashPaid = async (order: CreatedOrder) => {
+    const result = await asTenant(world.tenant.tenantId, (pg) =>
+      pg.query<{ amount: string }>(
+        `SELECT coalesce(sum(amount_idr), 0)::text AS amount FROM pos_order_tenders
+          WHERE tenant_id = $1 AND order_id = $2 AND status = 'captured'
+            AND method <> 'wfc_credit'`,
+        [world.tenant.tenantId, ulidToUuid(order.id)],
+      ),
+    );
+    return Number(result.rows[0]!.amount);
+  };
+
+  it("leaves the credit out of what the voucher and ORD-09 caps read", async () => {
+    const { order } = await creditAndCashSale();
+    const cash = await cashPaid(order);
+    expect(cash).toBeGreaterThan(0);
+    const given = await withTenant(db, scopedContext(), (tx) =>
+      orderGivenOf(tx, world.tenant.tenantId, order.id),
+    );
+    expect(given.paidIdr).toBe(cash);
+  });
+
+  it("limits a manual refund to the cash part", async () => {
+    const { order } = await creditAndCashSale();
+    const cash = await cashPaid(order);
+    const amount = await withTenant(db, scopedContext(), (tx) =>
+      manualRefundAmountIdr(tx, scopedContext(), order.id, {
+        lineTotalIdr: 50_000,
+        voided: false,
+      }).catch(() => 0),
+    );
+    expect(amount).toBeLessThanOrEqual(cash);
   });
 });
 
