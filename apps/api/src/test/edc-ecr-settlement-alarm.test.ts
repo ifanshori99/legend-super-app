@@ -5,8 +5,10 @@
 // outlet supervisors and owners. Money is never changed: alert only.
 //
 // "Matches" = an `edc_settlement_rows` line linked to the sale
-// (matched_edc_transaction_id) with status matched or mismatch (the import
-// already decided terminal + RRN + amount; a mismatch has its own alert).
+// (matched_edc_transaction_id) with status matched (the import already decided
+// terminal + RRN + amount); a mismatch line does not close the sale. An edge
+// sale's age counts from the cloud's first receipt (edge_edc_ingests), never
+// from the tablet's own created_at.
 // The clock is the database's: the application clock passed in never moves
 // the H+1 cut.
 
@@ -225,6 +227,28 @@ async function seedSettlement(
   });
 }
 
+/** The cloud's own record of when it first received an edge sale. */
+async function seedIngest(edcId: string, receivedHoursAgo: number) {
+  await asOwnerTenant((client) =>
+    client.query(
+      `INSERT INTO edge_edc_ingests
+         (tenant_id, transaction_id, outlet_id, edge_node_id, event_id, sequence,
+          state, state_hash, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 1, 'ingested', $6,
+               now() - make_interval(hours => $7), now())`,
+      [
+        tenant.tenantId,
+        edcId,
+        tenant.outletId,
+        randomUUID(),
+        randomUUID(),
+        "0".repeat(64),
+        receivedHoursAgo,
+      ],
+    ),
+  );
+}
+
 async function clean(): Promise<void> {
   // A clean slate: earlier tests' sales, files and alerts are not this one's.
   await asOwnerTenant(async (client) => {
@@ -326,10 +350,32 @@ describe("approved ECR sale without a settlement line (wasr7.33)", () => {
     expect(sent[0]?.payload.imported).toBe("no");
   });
 
-  it("a mismatch line already has its own alert and does not raise this one", async () => {
+  it("a mismatch line does not close the sale: it still alerts", async () => {
     await clean();
     const id = await seedSale();
     await seedSettlement({ link: { edcId: id, status: "mismatch" } });
+    await run();
+    const sent = await alerts();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.payload.edcTransactionIds).toContain(id);
+  });
+
+  it("a tablet clock in the future cannot hide a sale: age counts from cloud receipt", async () => {
+    await clean();
+    const id = await seedSale({ ageHours: -7 * 24 });
+    await seedSettlement();
+    await seedIngest(id, 30);
+    await run();
+    const sent = await alerts();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.payload.edcTransactionIds).toContain(id);
+  });
+
+  it("a future tablet time received an hour ago is still inside H+1", async () => {
+    await clean();
+    const id = await seedSale({ ageHours: -7 * 24 });
+    await seedSettlement();
+    await seedIngest(id, 1);
     await run();
     expect(await alerts()).toHaveLength(0);
   });

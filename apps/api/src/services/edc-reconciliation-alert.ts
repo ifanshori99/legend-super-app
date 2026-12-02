@@ -310,9 +310,10 @@ type MissingSettlementGroup = {
 /**
  * legend-wasr7.33 (second opinion 1273 P3 3): the only proof that an ECR sale
  * was approved is the tablet's answer, so an approved ECR sale that backs a
- * live tender and has no bank settlement line (an `edc_settlement_rows` line
- * linked to it, matched or mismatch; the import decided terminal, RRN and
- * amount) more than a day after it was keyed warns the outlet supervisors and
+ * live tender and has no matched bank settlement line (an `edc_settlement_rows`
+ * line with status matched; the import decided terminal, RRN and amount; a
+ * mismatch line does not close it) more than a day after the cloud first saw
+ * it (never the tablet's own clock) warns the outlet supervisors and
  * owners, whether or not the "perlu dicek" flag is still set. Two texts: the
  * outlet imported a settlement since the sale (the bank did not list it) or
  * did not (the settlement is not imported yet). One alert per (outlet, due
@@ -331,22 +332,31 @@ export async function alertEcrApprovedWithoutSettlement(
     groups = await withTenant(db, context, async (tx) => {
       const found = await tx.execute<MissingSettlementGroup>(sql`
         WITH missing AS (
-          SELECT e.id, e.outlet_id, e.amount_idr, e.created_at,
-                 to_char(((e.created_at + interval '24 hours')
+          SELECT e.id, e.outlet_id, e.amount_idr, s.seen_at AS created_at,
+                 to_char(((s.seen_at + interval '24 hours')
                             AT TIME ZONE 'Asia/Jakarta')::date, 'YYYY-MM-DD') AS due_date,
                  EXISTS (
                    SELECT 1 FROM edc_settlement_files f
                    WHERE f.tenant_id = e.tenant_id
                      AND f.outlet_id = e.outlet_id
                      AND f.bank = e.bank
-                     AND f.created_at >= e.created_at
+                     AND f.created_at >= s.seen_at
                  ) AS imported
           FROM edc_transactions e
+          -- An edge row's created_at is the tablet's own clock (a forged
+          -- future time must not hide the sale): age counts from the first
+          -- time the cloud received it (edge_edc_ingests.created_at, set by
+          -- the database and never updated); LEAST ignores a missing ingest.
+          LEFT JOIN edge_edc_ingests i
+            ON i.tenant_id = e.tenant_id AND i.transaction_id = e.id
+          CROSS JOIN LATERAL (
+            SELECT LEAST(e.created_at, i.created_at) AS seen_at
+          ) s
           WHERE e.tenant_id = ${tenantId}::uuid
             AND e.type = 'sale'
             AND e.mode = 'ecr'
             AND e.status = 'approved'
-            AND e.created_at <= now() - interval '24 hours'
+            AND s.seen_at <= now() - interval '24 hours'
             AND EXISTS (
               SELECT 1 FROM pos_order_tenders t
               WHERE t.tenant_id = e.tenant_id
@@ -357,7 +367,7 @@ export async function alertEcrApprovedWithoutSettlement(
               SELECT 1 FROM edc_settlement_rows r
               WHERE r.tenant_id = e.tenant_id
                 AND r.matched_edc_transaction_id = e.id
-                AND r.match_status IN ('matched', 'mismatch')
+                AND r.match_status = 'matched'
             )
         )
         , grouped AS (
