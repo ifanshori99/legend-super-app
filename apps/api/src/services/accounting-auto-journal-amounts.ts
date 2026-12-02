@@ -292,6 +292,8 @@ const orderPaidSchema = z.object({
   paidGatewayIdr: idr,
   paidEdcIdr: idr,
   paidPointsIdr: idr,
+  /** W11: WFC pass credit that paid food and drink; absent in older events. */
+  paidWfcCreditIdr: idr.nonnegative().default(0),
   /** Reservation DP applied (slice 2); absent means no DP applied. */
   paidDepositIdr: idr.nonnegative().default(0),
   paidAt: time,
@@ -309,6 +311,8 @@ const orderRefundedSchema = z.object({
   refundGatewayIdr: idr,
   refundEdcIdr: idr,
   refundPointsIdr: idr,
+  /** W11: credit given back to the pass; never money. Absent in older events. */
+  refundWfcCreditIdr: idr.nonnegative().default(0),
   /** Tender lines (method + amount), absent on events stored without them. */
   lines: z.array(z.object({ method: z.string(), amountIdr: idr })).default([]),
   refundedAt: time,
@@ -1718,6 +1722,7 @@ async function qrSaleGatewayOf(
     p.paidCashIdr !== 0 ||
     p.paidEdcIdr !== 0 ||
     p.paidPointsIdr !== 0 ||
+    p.paidWfcCreditIdr !== 0 ||
     p.paidGatewayIdr !== gatewayIdr
   )
     throw new AccountingError(
@@ -2113,6 +2118,7 @@ async function chargePaidFactOf(
         paidGatewayIdr: 0,
         paidEdcIdr: 0,
         paidPointsIdr: 0,
+        paidWfcCreditIdr: 0,
         discountIdr: 0,
         grossSalesIdr: p.grossSalesIdr,
         serviceChargeIdr: p.serviceChargeIdr,
@@ -2155,6 +2161,7 @@ async function chargePaidFactOf(
         paidGatewayIdr: 0,
         paidEdcIdr: p.amountIdr,
         paidPointsIdr: 0,
+        paidWfcCreditIdr: 0,
         discountIdr: 0,
         grossSalesIdr: p.grossSalesIdr,
         serviceChargeIdr: p.serviceChargeIdr,
@@ -2193,6 +2200,7 @@ async function chargePaidFactOf(
       paidGatewayIdr: p.amountIdr - withReceipt,
       paidEdcIdr: 0,
       paidPointsIdr: 0,
+      paidWfcCreditIdr: 0,
       discountIdr: 0,
       grossSalesIdr: p.grossSalesIdr,
       serviceChargeIdr: p.serviceChargeIdr,
@@ -2392,6 +2400,7 @@ async function chargeRefundedFactOf(
       refundGatewayClearingIdr: p.amountIdr - deposit,
       refundEdcIdr: 0,
       refundPointsIdr: 0,
+      refundWfcCreditIdr: 0,
     },
     sourceId: p.refundId,
     outletId: stored.outletId,
@@ -2516,6 +2525,7 @@ async function chargeCashReturnFactOf(
       refundGatewayClearingIdr: 0,
       refundEdcIdr: 0,
       refundPointsIdr: 0,
+      refundWfcCreditIdr: 0,
     },
     sourceId: p.refundId,
     outletId: stored.outletId,
@@ -2670,6 +2680,7 @@ async function chargeManualRefundFactOf(
       refundGatewayClearingIdr: 0,
       refundEdcIdr: cash ? 0 : p.amountIdr,
       refundPointsIdr: 0,
+      refundWfcCreditIdr: 0,
     },
     sourceId: p.refundId,
     outletId: stored.outletId,
@@ -2741,6 +2752,7 @@ export async function autoJournalFactOf(
           p.paidGatewayIdr,
           p.paidEdcIdr,
           p.paidPointsIdr,
+          p.paidWfcCreditIdr,
           p.paidDepositIdr,
         ].every((amount) => amount === 0)
       )
@@ -2774,6 +2786,7 @@ export async function autoJournalFactOf(
               ),
             );
       let gatewayIdr = qrSale?.gatewayIdr ?? 0;
+      let wfcCreditIdr = 0;
       const intentTenders: { intentId: string; amountIdr: number }[] = [];
       for (const tender of tenders) {
         let bucket: ReturnType<typeof tenderBucket>;
@@ -2784,6 +2797,7 @@ export async function autoJournalFactOf(
             "Captured tender has an unknown method",
           );
         }
+        if (bucket === "wfc_credit") wfcCreditIdr += tender.amountIdr;
         if (bucket !== "gateway") continue;
         gatewayIdr += tender.amountIdr;
         if (tender.paymentIntentId !== null)
@@ -2796,6 +2810,12 @@ export async function autoJournalFactOf(
         throw new AccountingError(
           "POSTING_AMOUNTS_MISMATCH",
           "Captured gateway tenders do not match paidGatewayIdr",
+        );
+      // W11: the credit journal line is the captured credit tenders, no more.
+      if (wfcCreditIdr !== p.paidWfcCreditIdr)
+        throw new AccountingError(
+          "POSTING_AMOUNTS_MISMATCH",
+          "Captured WFC credit tenders do not match paidWfcCreditIdr",
         );
       const states = await receiptStatesOf(
         tx,
@@ -2876,6 +2896,7 @@ export async function autoJournalFactOf(
           paidGatewayIdr: gatewayIdr - withReceipt + depositGatewayIdr,
           paidEdcIdr: p.paidEdcIdr,
           paidPointsIdr: p.paidPointsIdr,
+          paidWfcCreditIdr: p.paidWfcCreditIdr,
           discountIdr: p.discountIdr,
           grossSalesIdr: p.grossSalesIdr,
           serviceChargeIdr: p.serviceChargeIdr,
@@ -2916,7 +2937,8 @@ export async function autoJournalFactOf(
         p.refundCashIdr +
           p.refundGatewayIdr +
           p.refundEdcIdr +
-          p.refundPointsIdr,
+          p.refundPointsIdr +
+          p.refundWfcCreditIdr,
       );
       if (typeof components === "string")
         throw new AutoJournalPayloadInvalid(components);
@@ -3011,6 +3033,7 @@ export async function autoJournalFactOf(
           refundGatewayClearingIdr: gatewaySplit.clearingIdr,
           refundEdcIdr: p.refundEdcIdr,
           refundPointsIdr: p.refundPointsIdr,
+          refundWfcCreditIdr: p.refundWfcCreditIdr,
         },
         sourceId: p.refundId,
         outletId: p.outletId,

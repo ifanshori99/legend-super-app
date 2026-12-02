@@ -189,6 +189,23 @@ export function payrollLockedVariant(
     : undefined;
 }
 
+/**
+ * W11 (brief 1270 decision 28 §1): food and drink paid with a WFC pass credit
+ * leave `customer_deposit`, where the whole pass price was parked at the sale
+ * (the order itself is taxed at its full price, so the credit is not taxed
+ * twice). PENDING zmtrl.19: whether the credit is revenue, deferred revenue or
+ * taxed at the pass sale is not decided; these two lines are the only place
+ * that choice shows, so changing the account or the amount key is one edit
+ * here. The refund line is the mirror: a refunded sale gives the credit back
+ * to the pass (a liability again), never money.
+ */
+const wfcCreditPaidLine: L = ["customer_deposit", "debit", "paidWfcCreditIdr"];
+const wfcCreditRefundLine: L = [
+  "customer_deposit",
+  "credit",
+  "refundWfcCreditIdr",
+];
+
 /** Default rules (system data; tenants change accounts through mappings, not rules). */
 export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
   rule(
@@ -207,6 +224,7 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
       ["gateway_clearing", "debit", "paidGatewayIdr"],
       ["edc_clearing", "debit", "paidEdcIdr"],
       ["loyalty_liability", "debit", "paidPointsIdr"],
+      wfcCreditPaidLine,
       ["sales_discount", "debit", "discountIdr"],
       ["sales_revenue", "credit", "grossSalesIdr"],
       ["service_charge", "credit", "serviceChargeIdr"],
@@ -234,6 +252,7 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
       // Points returned to the member restore the liability the sale used
       // (mirror of the order.paid loyalty_liability debit, §3.20).
       ["loyalty_liability", "credit", "refundPointsIdr"],
+      wfcCreditRefundLine,
     ],
   ),
   // legend-xa9bc: a sale with PPN / other tax books each tax type to its own
@@ -251,6 +270,7 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
       ["gateway_clearing", "debit", "paidGatewayIdr"],
       ["edc_clearing", "debit", "paidEdcIdr"],
       ["loyalty_liability", "debit", "paidPointsIdr"],
+      wfcCreditPaidLine,
       ["sales_discount", "debit", "discountIdr"],
       ["sales_revenue", "credit", "grossSalesIdr"],
       ["service_charge", "credit", "serviceChargeIdr"],
@@ -277,6 +297,7 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
       ["gateway_clearing", "debit", "paidGatewayIdr"],
       ["edc_clearing", "debit", "paidEdcIdr"],
       ["loyalty_liability", "debit", "paidPointsIdr"],
+      wfcCreditPaidLine,
       ["sales_discount", "debit", "discountIdr"],
       ["sales_revenue", "credit", "grossSalesIdr"],
       ["service_charge", "credit", "serviceChargeIdr"],
@@ -296,6 +317,7 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
       ["gateway_clearing", "debit", "paidGatewayIdr"],
       ["edc_clearing", "debit", "paidEdcIdr"],
       ["loyalty_liability", "debit", "paidPointsIdr"],
+      wfcCreditPaidLine,
       ["sales_discount", "debit", "discountIdr"],
       ["sales_revenue", "credit", "grossSalesIdr"],
       ["service_charge", "credit", "serviceChargeIdr"],
@@ -322,6 +344,7 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
       ["gateway_clearing", "credit", "refundGatewayClearingIdr"],
       ["edc_clearing", "credit", "refundEdcIdr"],
       ["loyalty_liability", "credit", "refundPointsIdr"],
+      wfcCreditRefundLine,
     ],
   ),
   rule(

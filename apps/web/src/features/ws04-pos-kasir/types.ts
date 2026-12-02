@@ -49,7 +49,7 @@ export type PaymentMethodOption = {
 export type AllocationStatus = "confirmed" | "waiting" | "failed";
 
 /** A payment on the bill: the six methods, or loyalty points. */
-export type AllocationMethod = PaymentMethodCode | "points";
+export type AllocationMethod = PaymentMethodCode | "points" | "wfc_credit";
 
 /** A payment that already counts against the bill (DP is `bill.deposit`). */
 export type PaymentAllocation = {

@@ -96,6 +96,8 @@ const orderPaidSchema = z.object({
   grossSalesIdr: amount,
   discountIdr: amount,
   paidPointsIdr: amount,
+  /** W11: the part paid with a WFC pass credit earns no points. */
+  paidWfcCreditIdr: amount.default(0),
   cashierId: z.string().min(1).nullable().default(null),
   paidAt: time,
 });
@@ -108,6 +110,7 @@ const orderRefundedSchema = z.object({
   grossSalesIdr: amount,
   discountIdr: amount,
   refundPointsIdr: amount,
+  refundWfcCreditIdr: amount.default(0),
 });
 
 const orderVoidedSchema = z.object({
@@ -271,7 +274,10 @@ async function handleEvent(
       sourceId: data.refundId,
       refundEligibleIdr: Math.max(
         0,
-        data.grossSalesIdr - data.discountIdr - data.refundPointsIdr,
+        data.grossSalesIdr -
+          data.discountIdr -
+          data.refundPointsIdr -
+          data.refundWfcCreditIdr,
       ),
     };
     await reverseForOrder(tx, scope, input);
@@ -417,7 +423,10 @@ async function earnForPaidOrder(
   const paidAt = new Date(paid.paidAt);
   const eligibleSpend = Math.max(
     0,
-    paid.grossSalesIdr - paid.discountIdr - paid.paidPointsIdr,
+    paid.grossSalesIdr -
+      paid.discountIdr -
+      paid.paidPointsIdr -
+      paid.paidWfcCreditIdr,
   );
 
   const [created] = await tx
@@ -1210,7 +1219,8 @@ async function restoreRejectedRefund(
             0,
             parsed.data.grossSalesIdr -
               parsed.data.discountIdr -
-              parsed.data.refundPointsIdr,
+              parsed.data.refundPointsIdr -
+              parsed.data.refundWfcCreditIdr,
           ),
         );
     } else {

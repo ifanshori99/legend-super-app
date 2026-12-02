@@ -22,12 +22,18 @@ import type { Tx } from "./menu-internals.ts";
 import { postLedgerEntry } from "./point-ledger.service.ts";
 import type { TenderRow } from "./pos-order-support.ts";
 
-/** True when the bill took in captured tenders and every one of them is points. */
+/**
+ * True when the bill took in captured tenders and every one of them is points
+ * or WFC pass credit (W11): nothing of it was paid in money, so a void gives
+ * both back (`restorePointsTenders`, `restoreWfcCreditTenders`).
+ */
 export function isPointsOnlyCaptured(tenders: readonly TenderRow[]): boolean {
   const captured = tenders.filter((tender) => tender.status === "captured");
   return (
     captured.length > 0 &&
-    captured.every((tender) => tender.method === "points")
+    captured.every(
+      (tender) => tender.method === "points" || tender.method === "wfc_credit",
+    )
   );
 }
 

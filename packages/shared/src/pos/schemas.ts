@@ -648,11 +648,19 @@ export const POS_TENDER_METHODS = [
   "edc_card",
   "edc_qris",
   "points",
+  // W11: a WFC pass credit, spendable on food and drink only (cloud only).
+  "wfc_credit",
 ] as const;
 export const posTenderMethodSchema = z.enum(POS_TENDER_METHODS);
 export type PosTenderMethod = z.infer<typeof posTenderMethodSchema>;
 
-export const TENDER_BUCKETS = ["cash", "gateway", "edc", "points"] as const;
+export const TENDER_BUCKETS = [
+  "cash",
+  "gateway",
+  "edc",
+  "points",
+  "wfc_credit",
+] as const;
 export const tenderBucketSchema = z.enum(TENDER_BUCKETS);
 export type TenderBucket = z.infer<typeof tenderBucketSchema>;
 

@@ -47,6 +47,7 @@ import {
 import { readDbClock } from "./access.service.ts";
 import { wfcBusinessDate } from "./wfc-settings.ts";
 import { lockWfcClaim, type WfcClaimRow } from "./wfc-claim-lock.ts";
+import { grantWfcCredit } from "./wfc-credit.service.ts";
 import { wfcVisitPassFrozen } from "./wfc-refund-hold.ts";
 import { wfcEdgeProcess } from "./wfc-sale.service.ts";
 
@@ -259,6 +260,8 @@ export async function checkInWfcClaim(
           eq(wfcSeatReservations.id, claim.id),
         ),
       );
+    // W11: the claim's meal and drink credit becomes spendable at check-in.
+    await grantWfcCredit(tx, { ...claim, status: "checked_in" });
     await auditFacility(tx, context, actor, now, {
       action: "wfc_claim.checked_in",
       objectType: "wfc_claim",

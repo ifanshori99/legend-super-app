@@ -68,6 +68,7 @@ export const TENDER_LABEL: Record<PosTenderMethod, MessageKey> = {
   edc_card: "posDisplay.tender.edcCard",
   edc_qris: "posDisplay.tender.edcQris",
   points: "posDisplay.tender.points",
+  wfc_credit: "posDisplay.tender.wfcCredit",
 };
 
 /** Total quantity of the bill, e.g. 4 for 2× coffee + 1× rice + 1× pastry. */

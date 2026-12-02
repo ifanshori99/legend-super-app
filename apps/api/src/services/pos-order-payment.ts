@@ -75,6 +75,7 @@ import {
 } from "./pos-order-late-payment.ts";
 import { settlePosEdcStandalone } from "./pos-edc-standalone.ts";
 import { posEdcTenderPort, posPointsTenderPort } from "./pos-order-ports.ts";
+import { settleWfcCreditTender } from "./wfc-credit.service.ts";
 import { freshDetail, mutatePosOrder } from "./pos-order.service.ts";
 import {
   POS_ONLINE_CODE_LIFETIME_MS,
@@ -388,6 +389,7 @@ export async function addPosTender(
           input.method === "cash" ||
           isCodeMethod(input.method) ||
           input.method === "points" ||
+          input.method === "wfc_credit" ||
           ((input.method === "edc_card" || input.method === "edc_qris") &&
             input.standalone)
         )
@@ -702,6 +704,29 @@ export async function addPosTender(
             openedBy: caller.userId,
             now,
           });
+          break;
+        }
+        case "wfc_credit": {
+          // W11: food and drink paid with the member's WFC pass credit; the
+          // server prices it (nothing in the request but the method).
+          const settled = await settleWfcCreditTender(tx, context, {
+            orderId: order.id,
+            outletId: order.outletId,
+            remainingIdr: remaining,
+          });
+          [inserted] = await tx
+            .insert(posOrderTenders)
+            .values({
+              ...base,
+              id: settled.tenderId,
+              shiftId: nonCashShiftId,
+              provider: "manual",
+              amountIdr: idr(settled.amountIdr),
+              status: "captured",
+              resolvedAt: now,
+              capturedBy: caller.userId,
+            })
+            .returning();
           break;
         }
         case "edc_card":
