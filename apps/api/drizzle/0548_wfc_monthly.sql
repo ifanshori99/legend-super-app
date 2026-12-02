@@ -240,6 +240,24 @@ BEGIN
       RAISE EXCEPTION 'wfc visit % does not match an active pass', NEW.id
         USING ERRCODE = '23514';
     END IF;
+    -- W4 review P2: money that left the pass's link (a refund of ours that
+    -- did not fail, not of a parked fund, or any refund the provider made on
+    -- its own) ends its visits; the pass stays as it is for Finance.
+    IF EXISTS (
+         SELECT 1 FROM public.payment_intents i
+          WHERE i.tenant_id = pass.tenant_id
+            AND i.payment_link_id = pass.payment_link_id
+            AND (EXISTS (SELECT 1 FROM public.payment_refunds r
+                          WHERE r.tenant_id = i.tenant_id
+                            AND r.payment_intent_id = i.id
+                            AND r.status <> 'failed'
+                            AND r.unallocated_fund_id IS NULL)
+                 OR EXISTS (SELECT 1 FROM public.payment_provider_refunds p
+                             WHERE p.tenant_id = i.tenant_id
+                               AND p.payment_intent_id = i.id))) THEN
+      RAISE EXCEPTION 'wfc pass % was refunded', pass.id
+        USING ERRCODE = '23514';
+    END IF;
     IF (SELECT count(*) FROM public.wfc_seat_reservations
           WHERE tenant_id = NEW.tenant_id AND membership_id = NEW.membership_id
             AND status <> 'cancelled') >= pass.visits THEN

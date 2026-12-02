@@ -169,6 +169,11 @@ const periodTaken = () =>
   );
 const passInactive = () =>
   conflict("WFC_MEMBERSHIP_INACTIVE", "Pass bulanan ini belum aktif.");
+const passRefunded = () =>
+  conflict(
+    "WFC_MEMBERSHIP_REFUNDED",
+    "Pembayaran pass bulanan ini sudah dikembalikan, jadi tidak bisa dipakai lagi.",
+  );
 const noVisitLeft = () =>
   conflict(
     "WFC_NO_VISIT_LEFT",
@@ -225,6 +230,34 @@ async function visitsUsed(
       ),
     );
   return Number(row?.count ?? 0);
+}
+
+/**
+ * Whether money left the pass's link (W4 review P2): a refund of ours that did
+ * not fail (not of a parked fund) or any refund the provider made on its own.
+ * Same rule as the claim guard's, which has the last word.
+ */
+async function passLinkRefunded(
+  tx: Tx,
+  context: ScopedTenantContext,
+  linkId: string,
+): Promise<boolean> {
+  const result = await tx.execute(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM payment_intents i
+       WHERE i.tenant_id = ${context.tenant.tenantId}
+         AND i.payment_link_id = ${linkId}::uuid
+         AND (EXISTS (SELECT 1 FROM payment_refunds r
+                       WHERE r.tenant_id = i.tenant_id
+                         AND r.payment_intent_id = i.id
+                         AND r.status <> 'failed'
+                         AND r.unallocated_fund_id IS NULL)
+              OR EXISTS (SELECT 1 FROM payment_provider_refunds p
+                          WHERE p.tenant_id = i.tenant_id
+                            AND p.payment_intent_id = i.id))
+    ) AS refunded
+  `);
+  return result.rows[0]?.refunded === true;
 }
 
 function toMembership(
@@ -1214,6 +1247,11 @@ export async function bookWfcVisit(
     const pass = await loadOwnPass(tx, scope, passId, true);
     if (pass.status !== "active" || pass.paidIdr !== pass.priceIdr)
       throw passInactive();
+    if (
+      pass.paymentLinkId === null ||
+      (await passLinkRefunded(tx, context, pass.paymentLinkId))
+    )
+      throw passRefunded();
     const [product] = await tx
       .select()
       .from(facilityProducts)

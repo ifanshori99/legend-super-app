@@ -820,6 +820,87 @@ describe("the refund guards", () => {
   });
 });
 
+/** The provider refunded `amount` of the code on its own (W3 fact row). */
+async function providerRefundOf(s: Shop, intentId: string, amount: number) {
+  const id = randomUUID();
+  await owner.query(
+    `INSERT INTO payment_provider_refunds
+       (id, tenant_id, outlet_id, payment_intent_id, provider, provider_refund_id,
+        provider_payment_ref, amount_idr, source)
+     SELECT $1, tenant_id, outlet_id, id, 'doit', $2, provider_ref, $3, 'refund_webhook'
+       FROM payment_intents WHERE id = $4`,
+    [id, `PR-${id}`, amount, intentId],
+  );
+}
+
+/** A refund of ours on the code, paid out (as the payout would close it). */
+async function completedRefundOf(s: Shop, intentId: string, amount: number) {
+  const [row] = (
+    await owner.query<{ id: string }>(
+      `INSERT INTO payment_refunds
+         (tenant_id, outlet_id, payment_intent_id, amount_idr, reason, requested_by)
+       SELECT tenant_id, outlet_id, id, $2, 'Uji refund selesai', 'system:wfc'
+         FROM payment_intents WHERE id = $1
+       RETURNING id`,
+      [intentId, amount],
+    )
+  ).rows;
+  await owner.query(
+    `UPDATE payment_refunds
+        SET status = 'approved', approved_by = $2, decided_at = now()
+      WHERE id = $1 AND status = 'pending'`,
+    [row!.id, s.actor],
+  );
+  await owner.query(
+    `UPDATE payment_refunds SET status = 'completed', completed_at = now()
+      WHERE id = $1`,
+    [row!.id],
+  );
+}
+
+/** A second visit of the pass written without the service (guard only). */
+const directVisit = (s: Shop, passId: string, days: number) =>
+  q(
+    s.world,
+    `INSERT INTO wfc_seat_reservations
+       (tenant_id, outlet_id, seat_id, product_id, customer_profile_id, kind, access,
+        business_date, slot, status, seat_fee_idr, credit_idr, price_idr,
+        settings_version_id, floor_per_hour_idr, membership_id)
+     SELECT tenant_id, outlet_id, seat_id, product_id, customer_profile_id, kind, access,
+            business_date + $2::int,
+            tstzrange(lower(slot) + make_interval(days => $2::int),
+                      upper(slot) + make_interval(days => $2::int), '[)'),
+            'confirmed', 0, credit_idr, 0, settings_version_id, floor_per_hour_idr, membership_id
+       FROM wfc_seat_reservations WHERE membership_id = $1 LIMIT 1`,
+    [passId, days],
+  ).catch((e: { code?: string; message?: string }) => e);
+
+describe("a refunded pass (W4 review P2)", () => {
+  for (const [name, refund] of [
+    ["the provider refunded it on its own", providerRefundOf],
+    ["a refund of ours was paid out", completedRefundOf],
+  ] as const) {
+    it(`${name}: no more visits, by the service or the guard`, async () => {
+      const s = await shop();
+      const { pass, scope, intentId } = await activePass(s);
+      await bookWfcVisit(scope, pass.id, { startsAt: tomorrowAt("14:00") });
+      await refund(s, intentId, PRICE);
+      expect(
+        await failure(
+          bookWfcVisit(scope, pass.id, {
+            startsAt: wibAt(wibDate(2), "14:00"),
+          }),
+        ),
+      ).toMatchObject({ status: 409, code: "WFC_MEMBERSHIP_REFUNDED" });
+      expect(await directVisit(s, pass.id, 1)).toMatchObject({
+        code: "23514",
+        message: expect.stringContaining("was refunded"),
+      });
+      expect(await visitsOf(s.world, pass.id)).toHaveLength(1);
+    });
+  }
+});
+
 // ---- visits -------------------------------------------------------------------
 
 describe("visits", () => {
