@@ -771,7 +771,11 @@ describe("legend-7hgg2 the journal of an approved CASH manual close", () => {
       [
         transferId,
         transferSeed,
-        { method: "cash", shiftId: cash.shiftId, cashMovementId: cash.cashMovementId },
+        {
+          method: "cash",
+          shiftId: cash.shiftId,
+          cashMovementId: cash.cashMovementId,
+        },
       ],
     ] as const) {
       const result = await deliver(

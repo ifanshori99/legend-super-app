@@ -9,11 +9,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  createUlid,
-  tenantIdSchema,
-  ulidToUuid,
-} from "@starter/shared/core";
+import { createUlid, tenantIdSchema, ulidToUuid } from "@starter/shared/core";
 import {
   establishScopedTenantContext,
   establishTenantContext,
@@ -429,17 +425,14 @@ const key = () => `7hgg2-${randomUUID()}`;
 type Close = { id: string; status: string; method: string };
 
 const propose = (posRefundId: string, amountIdr: number, method = "cash") =>
-  staff.client
-    .post(CLOSES)
-    .set(originHeader)
-    .send({
-      idempotencyKey: key(),
-      posRefundId,
-      paymentIntentId: null,
-      amountIdr,
-      method,
-      note: "Dikembalikan tunai dari laci kasir",
-    });
+  staff.client.post(CLOSES).set(originHeader).send({
+    idempotencyKey: key(),
+    posRefundId,
+    paymentIntentId: null,
+    amountIdr,
+    method,
+    note: "Dikembalikan tunai dari laci kasir",
+  });
 const approve = (
   closeId: string,
   extra: Record<string, unknown> = {},
