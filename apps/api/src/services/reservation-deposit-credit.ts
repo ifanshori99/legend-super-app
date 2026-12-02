@@ -33,7 +33,10 @@ import { sql, type SQL } from "drizzle-orm";
 import type { Tx } from "./permission-resolver.ts";
 import { holdFactCoveredIdrSql } from "./refund-hold-coverage.ts";
 import { HOLD_TRANSACTION_CONFLICT_REASON } from "./refund-hold-reasons.ts";
-import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-foreign-sql.ts";
+import {
+  ownRefundEchoesFactSql,
+  providerRefundedForeignIdrSql,
+} from "./payment-provider-refunded-foreign-sql.ts";
 
 /** Advisory key of one DP intent's refund-vs-credit lock. */
 function depositIntentLockKey(tenantId: TenantId, intentId: string): string {
@@ -166,7 +169,7 @@ export function openReconHoldIdrSql(
   // credit-used surplus, so it counts that hold too (restrictive).
   options: { includeCreditUsed?: boolean } = {},
 ): SQL {
-  return sql`coalesce((SELECT sum(
+  return sql`(coalesce((SELECT sum(
       CASE
         -- 1072 I3 (A2): a transaction-conflict hold limits the credit in full
         -- until finance resolves it, whatever fact is on record. The reason
@@ -183,7 +186,34 @@ export function openReconHoldIdrSql(
       END) FROM refund_recon_holds h
     WHERE h.tenant_id=${tenant} AND h.payment_intent_id=${intent}
       AND h.resolved_at IS NULL
-      ${options.includeCreditUsed ? sql`` : sql`AND h.reason<>'credit_used_before_provider_refund'`}), 0)`;
+      ${options.includeCreditUsed ? sql`` : sql`AND h.reason<>'credit_used_before_provider_refund'`}), 0)
+    -- legend-vbb2w: an open synthetic_full hold carries the remainder PLUS
+    -- our refunds of the same transaction still on their way (pending or
+    -- approved, 1045 A1), and those refunds are already off the pool as our
+    -- own refunds. What the facts leave of such a hold is at most that share,
+    -- so it is taken off ONCE: the open holds' uncovered part less our live
+    -- refunds, never below 0 and never more than the live refunds (those of a
+    -- parked fund are no part of it, nor is a hold of another transaction or
+    -- another kind: restrictive). A completed refund is not live any more, so
+    -- the hold counts in full again until it closes.
+    - least(
+      coalesce((SELECT sum(greatest(h.amount_idr - ${holdFactCoveredIdrSql}, 0))
+        FROM refund_recon_holds h
+        WHERE h.tenant_id=${tenant} AND h.payment_intent_id=${intent}
+          AND h.resolved_at IS NULL
+          AND h.provider_refund_id_kind='synthetic_full'
+          AND h.reason<>${HOLD_TRANSACTION_CONFLICT_REASON}
+          AND h.reason<>'credit_used_before_provider_refund'
+          AND h.provider_payment_ref = (SELECT li.provider_ref FROM payment_intents li
+            WHERE li.tenant_id=${tenant} AND li.id=${intent})), 0),
+      coalesce((SELECT sum(lr.amount_idr) FROM payment_refunds lr
+        WHERE lr.tenant_id=${tenant} AND lr.payment_intent_id=${intent}
+          AND lr.status IN ('pending','approved')
+          AND lr.unallocated_fund_id IS NULL
+          -- a refund of ours a provider fact already echoes is counted by that
+          -- fact path, never part of what the hold carried
+          AND NOT EXISTS (SELECT 1 FROM payment_provider_refunds ep
+            WHERE ${ownRefundEchoesFactSql("lr", "ep")})), 0)))`;
 }
 
 type AllocationCredit = {
