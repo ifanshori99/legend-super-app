@@ -36,6 +36,12 @@ export const EDC_RECONCILIATION_OVERDUE_MS = 24 * 60 * 60 * 1000;
 const OVERDUE_GROUP_LIMIT = 100;
 const OVERDUE_EVENT = "pos_shift.edc_reconciliation_overdue";
 const ECR_MISSING_EVENT = "edc_transaction.ecr_settlement_missing";
+/**
+ * One done outbox row per sale already alerted (deterministic source event id
+ * from tenant + sale id): the alert group key holds the set of sales, so a
+ * changed group alone cannot tell which sales were already reported.
+ */
+const ECR_MISSING_SALE_EVENT = "edc_transaction.ecr_settlement_missing_sale";
 
 function alertUlid(key: readonly string[]): string {
   const hex = createHash("sha256")
@@ -317,7 +323,9 @@ type MissingSettlementGroup = {
  * owners, whether or not the "perlu dicek" flag is still set. Two texts: the
  * outlet imported a settlement since the sale (the bank did not list it) or
  * did not (the settlement is not imported yet). One alert per (outlet, due
- * day, text, set of sales): a rerun is a no-op, a new late sale alerts again.
+ * day, text, set of sales) and each sale is alerted once ever (a marker row
+ * written with the alert; this alarm never shipped before the markers, so no
+ * older alerts need reading): a rerun is a no-op, a new late sale alerts alone.
  * The H+1 cut is the database clock. Alert only: no money, tender or flag
  * changes. Never throws.
  */
@@ -369,6 +377,12 @@ export async function alertEcrApprovedWithoutSettlement(
                 AND r.matched_edc_transaction_id = e.id
                 AND r.match_status = 'matched'
             )
+            AND NOT EXISTS (
+              SELECT 1 FROM notification_outbox n
+              WHERE n.tenant_id = e.tenant_id
+                AND n.source_event_id = md5(concat_ws(':', ${ECR_MISSING_SALE_EVENT}::text,
+                                                     e.tenant_id::text, e.id::text))::uuid
+            )
         )
         , grouped AS (
           SELECT md5(concat_ws(':', ${ECR_MISSING_EVENT}::text, ${tenantId}::text,
@@ -401,8 +415,26 @@ export async function alertEcrApprovedWithoutSettlement(
   for (const group of groups) {
     const id = uuidToUlid(group.alert_uuid);
     try {
-      await withTenant(db, context, (tx) =>
-        notifyOutletSupervisors(
+      const sent = await withTenant(db, context, async (tx) => {
+        // Two workers can hold different sets ({s1} and {s1,s2}) with
+        // different group keys: serialize per outlet, then read the markers
+        // again. A set that changed under us is skipped, the next run builds
+        // the right one.
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`edc-ecr-missing:${tenantId}:${group.outlet_id}`}, 0))`,
+        );
+        const fresh = await tx.execute<{ n: number }>(sql`
+          SELECT count(*)::int AS n
+          FROM unnest(string_to_array(${group.sale_ids}, ',')) AS sale_id
+          WHERE NOT EXISTS (
+            SELECT 1 FROM notification_outbox o
+            WHERE o.tenant_id = ${tenantId}::uuid
+              AND o.source_event_id = md5(concat_ws(':', ${ECR_MISSING_SALE_EVENT}::text,
+                                                    ${tenantId}::text, sale_id))::uuid
+          )
+        `);
+        if (fresh.rows[0]?.n !== group.row_count) return false;
+        await notifyOutletSupervisors(
           tx,
           context,
           {
@@ -429,14 +461,28 @@ export async function alertEcrApprovedWithoutSettlement(
               ? "EDC ECR tidak ada di laporan bank"
               : "Settlement EDC belum diimpor",
             body: group.imported
-              ? `${group.row_count} pembayaran EDC (${rupiah(Number(group.total_idr))}) tercatat disetujui lebih dari 1 hari lalu, tetapi tidak ada di laporan settlement bank. Periksa slip dan laporan bank; uang tidak diubah otomatis.`
+              ? `${group.row_count} pembayaran EDC (${rupiah(Number(group.total_idr))}) tercatat disetujui lebih dari 1 hari lalu, tetapi tidak ditemukan di laporan settlement yang sudah diimpor. Periksa slip dan laporan bank; uang tidak diubah otomatis.`
               : `${group.row_count} pembayaran EDC (${rupiah(Number(group.total_idr))}) tercatat disetujui lebih dari 1 hari lalu, tetapi settlement belum diimpor. Impor laporan settlement bank outlet ini lalu periksa hasilnya.`,
           },
           now,
-        ),
-      );
-      result.shifts += 1;
-      result.rows += group.row_count;
+        );
+        // Same transaction as the alert: either both are recorded or neither.
+        await tx.execute(sql`
+          INSERT INTO notification_outbox
+            (tenant_id, id, outlet_id, source_event_id, event_type, payload, status, attempts)
+          SELECT ${tenantId}::uuid, gen_random_uuid(), ${group.outlet_id}::uuid,
+                 md5(concat_ws(':', ${ECR_MISSING_SALE_EVENT}::text, ${tenantId}::text, sale_id))::uuid,
+                 ${ECR_MISSING_SALE_EVENT}, jsonb_build_object('edcTransactionId', sale_id),
+                 'done', 1
+          FROM unnest(string_to_array(${group.sale_ids}, ',')) AS sale_id
+          ON CONFLICT DO NOTHING
+        `);
+        return true;
+      });
+      if (sent) {
+        result.shifts += 1;
+        result.rows += group.row_count;
+      }
     } catch (err) {
       logger.warn(
         { err, tenantId, outletId: group.outlet_id },

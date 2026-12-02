@@ -26,6 +26,7 @@ import { createIsolatedTenant, owner } from "./floor-test-helpers.ts";
 import type { IsolatedTenant } from "./floor-test-helpers.ts";
 
 const EVENT = "edc_transaction.ecr_settlement_missing";
+const MARKER_EVENT = "edc_transaction.ecr_settlement_missing_sale";
 const AMOUNT = 55_000;
 
 let tenant: IsolatedTenant;
@@ -266,8 +267,8 @@ async function clean(): Promise<void> {
       [tenant.tenantId],
     );
     await client.query(
-      `DELETE FROM notification_outbox WHERE tenant_id = $1 AND event_type = $2`,
-      [tenant.tenantId, EVENT],
+      `DELETE FROM notification_outbox WHERE tenant_id = $1 AND event_type = ANY($2)`,
+      [tenant.tenantId, [EVENT, MARKER_EVENT]],
     );
   });
 }
@@ -334,6 +335,38 @@ describe("approved ECR sale without a settlement line (wasr7.33)", () => {
     await clean();
     await seedSale();
     await run();
+    await run();
+    const sent = await alerts();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.payload.imported).toBe("no");
+  });
+
+  it("a new late sale in the same group alerts once for itself only; the old sale is never alerted again", async () => {
+    await clean();
+    const first = await seedSale();
+    await seedSettlement({ ageHours: 1 });
+    await run();
+    const second = await seedSale();
+    await run();
+    await run();
+    await runEdcReconciliationOverdueJob(context(), new Date(), {
+      force: true,
+    });
+    const sent = await alerts();
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.payload.edcTransactionIds).toContain(first);
+    expect(sent[1]).toMatchObject({
+      payload: { count: "1", totalIdr: String(AMOUNT), imported: "yes" },
+    });
+    expect(sent[1]?.payload.edcTransactionIds).toContain(second);
+    expect(sent[1]?.payload.edcTransactionIds).not.toContain(first);
+  });
+
+  it("a sale alerted as not imported is not alerted again once a settlement arrives", async () => {
+    await clean();
+    await seedSale();
+    await run();
+    await seedSettlement({ ageHours: 0 });
     await run();
     const sent = await alerts();
     expect(sent).toHaveLength(1);
