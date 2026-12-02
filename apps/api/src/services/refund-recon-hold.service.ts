@@ -58,6 +58,7 @@ import { assertPaymentPermission } from "./payment-support.ts";
 import type { Tx } from "./permission-resolver.ts";
 import {
   holdFactCoverage,
+  syntheticFullCovers,
   transactionLeftIdr,
 } from "./refund-hold-coverage.ts";
 import { lockDepositIntentsExclusive } from "./reservation-deposit-credit.ts";
@@ -583,8 +584,13 @@ async function countHold(
     await assertNoRefundInFlight(providerPaymentRef);
     const leftNow = () =>
       transactionLeftIdr(tx, tenantId, intent, providerPaymentRef);
+    // legend-o5iyl (1125): the official exception to 1119 for this hold: it is
+    // measured by the transaction, not by its fact (`syntheticFullCoversSql`,
+    // the same predicate as the auto-close). No fact is made up for it.
+    const covered = () =>
+      syntheticFullCovers(tx, tenantId, intent, providerPaymentRef);
     let left = await leftNow();
-    if (left <= 0) return counted;
+    if (left <= 0 && (await covered())) return counted;
     if (!(await rowOf("synthetic_full", named, providerPaymentRef))) {
       // The recorder works out the remainder itself; it needs the amount of
       // the transaction only when no evidence names it.
@@ -606,8 +612,9 @@ async function countHold(
         throw notRecorded();
       left = await leftNow();
     }
-    // Closed only with the whole transaction accounted for, to the rupiah.
-    if (left !== 0) throw notRecorded();
+    // Closed only with the whole transaction accounted for, to the rupiah, and
+    // none of our refunds on its way.
+    if (left !== 0 || !(await covered())) throw notRecorded();
     return counted;
   }
 

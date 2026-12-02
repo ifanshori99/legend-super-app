@@ -62,7 +62,7 @@ import {
 import { appendPaymentEvent } from "./payment-support.ts";
 import {
   holdFactCoversSql,
-  transactionLeftIdr,
+  syntheticFullCoversSql,
 } from "./refund-hold-coverage.ts";
 import { HOLD_TRANSACTION_CONFLICT_REASON } from "./refund-hold-reasons.ts";
 import type { Tx } from "./permission-resolver.ts";
@@ -370,13 +370,10 @@ export async function recordProviderRefundInTx(
     // intent and deposit-intent locks). Less: the hold stays open in full, and
     // keeps counting against the refund limit; finance decides.
     // A `synthetic_full` hold carries the remainder plus our refunds still on
-    // their way, while its fact is the remainder only: it closes only when the
-    // whole transaction is accounted for (the rule of the hold resolver).
-    if (
-      refundIdKind === "synthetic_full" &&
-      (await transactionLeftIdr(tx, tenantId, intent, providerPaymentRef)) > 0
-    )
-      return;
+    // their way, while its fact is the remainder only: it is measured by the
+    // transaction, not its fact (legend-o5iyl, the one exception to 1119, see
+    // `syntheticFullCoversSql`): closed only when nothing is left of the
+    // transaction and no refund of ours is in flight.
     await tx
       .update(refundReconHolds)
       .set({
@@ -398,7 +395,7 @@ export async function recordProviderRefundInTx(
           // to close, never closed by itself.
           ne(refundReconHolds.reason, HOLD_TRANSACTION_CONFLICT_REASON),
           refundIdKind === "synthetic_full"
-            ? undefined
+            ? syntheticFullCoversSql(tenantId, intent, providerPaymentRef)
             : holdFactCoversSql(tenantId, refundReconHolds.id),
         ),
       );

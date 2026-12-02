@@ -1283,6 +1283,50 @@ describe("1025-d (2) holds of our own refund (payment:<ref>) close only when not
     expect(await providerRows(intent.id), "no new row").toEqual([]);
     expect(fake.calls, "nothing paid by the resolve").toHaveLength(1);
   });
+
+  it("1025-d-28b (o5iyl, exception to 1119) T100k, our R30k completed, the fact of the hold's refund is 70k: the hold is measured by the transaction (nothing left), it closes without a new fact", async () => {
+    const intent = await seedIntent();
+    await completeOwnRefund(intent, 30_000);
+    const refundId = OWN(intent);
+    await seedProviderRow(intent, refundId, 70_000, refundId, "synthetic_full");
+    const holdId = await seedHold(intent, {
+      refundId,
+      kind: "synthetic_full",
+      amountIdr: BILL,
+    });
+
+    const response = await resolveHold(staff, holdId, "counted_against_intent");
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
+    const rows = await providerRows(intent.id);
+    expect(rows, "no fictitious fact").toHaveLength(1);
+    expect(rows[0]).toMatchObject({ amount_idr: "70000" });
+    await expectNothingRefundable(intent);
+  });
+
+  it("1025-d-28c (o5iyl) part of the transaction is left AND our refund is on its way: 422, the hold stays open, nothing is recorded", async () => {
+    const intent = await seedIntent();
+    await seedProviderRow(intent, "rf_c_1", 40_000);
+    await owner.query(
+      `INSERT INTO payment_refunds
+         (id, tenant_id, outlet_id, payment_intent_id, amount_idr, reason, status,
+          requested_by, approved_by, decided_at)
+       SELECT gen_random_uuid(), tenant_id, outlet_id, id, 30000, 'Pengembalian dana',
+              'approved', 'requester', 'approver', now()
+         FROM payment_intents WHERE id = $1`,
+      [intent.id],
+    );
+    const holdId = await seedHold(intent, {
+      refundId: OWN(intent),
+      kind: "synthetic_full",
+      amountIdr: BILL,
+    });
+
+    const response = await resolveHold(staff, holdId, "counted_against_intent");
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(await isOpen(holdId)).toBe(true);
+    expect(await providerRows(intent.id)).toHaveLength(1);
+  });
 });
 
 describe("1025-d (3) a hold without a provider refund id can be counted under hold:<holdId>", () => {
