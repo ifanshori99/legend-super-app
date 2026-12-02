@@ -665,7 +665,8 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
     await expectFlagged(w.itemId, "revived proposal", {
       reason: "attestation_count",
     });
-    // The recon hold (PAYOUT-62) refuses the approve; the item then stays
+    // The approve refuses the revived proposal itself (PAYOUT-71, legend-0uroq;
+    // before it, only the recon hold PAYOUT-62 did); the item then stays
     // flagged on the next night run.
     // The driver wraps the database error: the code is on its cause.
     const refused = await W.resolve(
@@ -679,7 +680,7 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
       (error: unknown) => error as { cause?: { message?: string } },
     );
     expect(refused?.cause?.message ?? "", "approve refused").toMatch(
-      /PAYOUT-62/,
+      /PAYOUT-71/,
     );
     await runRecon();
     await expectFlagged(w.itemId, "revived proposal after a refused approve", {
