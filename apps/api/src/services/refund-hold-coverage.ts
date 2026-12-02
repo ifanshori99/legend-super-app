@@ -113,6 +113,70 @@ export const ownCompletedIdrSql = (
        WHERE ${ownRefundEchoesFactSql("r", "p")}))`;
 
 /**
+ * SQL scalar: what is left of one provider transaction of the intent (the
+ * rupiah left after the provider refunds recorded on it and our completed
+ * refunds of it). The one definition of `transactionLeftIdr` and
+ * `syntheticFullCoversSql`.
+ */
+const transactionLeftSql = (
+  tenantId: TenantId,
+  intent: typeof paymentIntents.$inferSelect,
+  providerPaymentRef: string,
+): SQL => sql`(coalesce((SELECT sum(e.amount_idr) FROM payment_evidence e
+        WHERE e.tenant_id = ${tenantId}::uuid
+          AND e.payment_intent_id = ${intent.id}::uuid
+          AND e.provider = ${PROVIDER}
+          AND e.provider_ref = ${providerPaymentRef}), ${String(intent.amountIdr)}::numeric)
+    - (SELECT coalesce(sum(p.amount_idr), 0) FROM payment_provider_refunds p
+        WHERE p.tenant_id = ${tenantId}::uuid
+          AND p.payment_intent_id = ${intent.id}::uuid
+          AND p.provider = ${PROVIDER}
+          AND p.provider_payment_ref = ${providerPaymentRef})
+    - ${ownCompletedIdrSql(tenantId, intent.id, providerPaymentRef, providerPaymentRef === intent.providerRef)})`;
+
+/**
+ * legend-o5iyl (1125), the official exception to the 1119 rule for a
+ * `synthetic_full` hold (CTO decision, 2 Dec): the provider's `refunded` status
+ * is about the WHOLE transaction, so the hold is measured by the transaction,
+ * not by its fact. Predicate: nothing is left of the transaction (the provider
+ * rows and our completed refunds account for all of it) AND no refund of ours
+ * is still on its way for it (pending or approved; a refund of a parked fund of
+ * ANOTHER transaction is not part of this one). Else the hold stays open. One
+ * statement, for the WHERE of the closing UPDATE and for the resolver; read
+ * under the intent lock. Never adds a fact.
+ */
+export const syntheticFullCoversSql = (
+  tenantId: TenantId,
+  intent: typeof paymentIntents.$inferSelect,
+  providerPaymentRef: string,
+): SQL => sql`(${transactionLeftSql(tenantId, intent, providerPaymentRef)} <= 0
+  AND NOT EXISTS (SELECT 1 FROM payment_refunds r
+    WHERE r.tenant_id = ${tenantId}::uuid
+      AND r.payment_intent_id = ${intent.id}::uuid
+      AND r.status IN ('pending', 'approved')
+      AND NOT (r.unallocated_fund_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM payment_unallocated_funds f
+          JOIN payment_evidence fe
+            ON fe.tenant_id = f.tenant_id AND fe.id = f.evidence_id
+         WHERE f.tenant_id = r.tenant_id
+           AND f.id = r.unallocated_fund_id
+           AND (fe.provider <> ${PROVIDER}
+             OR fe.provider_ref <> ${providerPaymentRef})))))`;
+
+/** `syntheticFullCoversSql` read in the transaction that closes the hold. */
+export async function syntheticFullCovers(
+  tx: Tx,
+  tenantId: TenantId,
+  intent: typeof paymentIntents.$inferSelect,
+  providerPaymentRef: string,
+): Promise<boolean> {
+  const { rows } = await tx.execute(
+    sql`SELECT ${syntheticFullCoversSql(tenantId, intent, providerPaymentRef)} AS ok`,
+  );
+  return rows[0]?.ok === true;
+}
+
+/**
  * What is left of one provider transaction of the intent: its amount (the
  * recorded evidence of the reference, else the intent's own amount) minus the
  * provider refunds recorded on it, minus our completed refunds of it (see
@@ -124,20 +188,8 @@ export async function transactionLeftIdr(
   intent: typeof paymentIntents.$inferSelect,
   providerPaymentRef: string,
 ): Promise<number> {
-  const { rows } = await tx.execute(sql`SELECT
-      (SELECT sum(e.amount_idr) FROM payment_evidence e
-        WHERE e.tenant_id = ${tenantId}::uuid
-          AND e.payment_intent_id = ${intent.id}::uuid
-          AND e.provider = ${PROVIDER}
-          AND e.provider_ref = ${providerPaymentRef})::text AS evidence,
-      (SELECT coalesce(sum(p.amount_idr), 0) FROM payment_provider_refunds p
-        WHERE p.tenant_id = ${tenantId}::uuid
-          AND p.payment_intent_id = ${intent.id}::uuid
-          AND p.provider = ${PROVIDER}
-          AND p.provider_payment_ref = ${providerPaymentRef})::text AS provider,
-      ${ownCompletedIdrSql(tenantId, intent.id, providerPaymentRef, providerPaymentRef === intent.providerRef)}::text AS own`);
-  const row = rows[0];
-  const amount =
-    row?.evidence == null ? Number(intent.amountIdr) : Number(row.evidence);
-  return amount - Number(row?.provider ?? 0) - Number(row?.own ?? 0);
+  const { rows } = await tx.execute(
+    sql`SELECT ${transactionLeftSql(tenantId, intent, providerPaymentRef)}::text AS left_idr`,
+  );
+  return Number(rows[0]?.left_idr ?? 0);
 }

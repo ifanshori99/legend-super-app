@@ -1224,7 +1224,7 @@ describe("1025-d (2) holds of our own refund (payment:<ref>) close only when not
     expect([409, 422], JSON.stringify(refused.body)).toContain(refused.status);
   });
 
-  it("1025-d-27 (o5iyl, rule 1119) provider rows plus completed own refunds do not close the hold: the facts of its refund (none, or the remainder only) are below the hold, 409, nothing recorded, the hold stays open", async () => {
+  it("1025-d-27 provider rows plus completed own refunds are summed: a shortfall is counted by the resolve (the rest of the transaction is recorded), once they reach the transaction the hold closes without a new row", async () => {
     const intent = await seedIntent();
     await completeOwnRefund(intent, 20_000);
     await seedProviderRow(intent, "rf_part_1", 40_000);
@@ -1234,19 +1234,17 @@ describe("1025-d (2) holds of our own refund (payment:<ref>) close only when not
       amountIdr: BILL,
     });
 
-    // 20.000 (ours) + 40.000 (provider) = 60.000: the resolve would record the
-    // missing 40.000 as the fact of the hold's refund, below its 100.000. The
-    // hold stays open in full, nothing is recorded (the record is rolled back).
+    // 20.000 (ours) + 40.000 (provider) = 60.000: the missing 40.000 is
+    // recorded (restrictive), so the whole 100.000 is accounted for.
     const short = await resolveHold(staff, holdId, "counted_against_intent");
-    expect(short.status, JSON.stringify(short.body)).toBe(409);
-    expect(short.body.error.code).toBe("REFUND_HOLD_FACT_SHORT");
-    expect(await isOpen(holdId)).toBe(true);
-    expect(await providerRows(intent.id)).toHaveLength(1);
-    // Nothing of the payment is refundable while the hold is open.
+    expect(short.status, JSON.stringify(short.body)).toBe(200);
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
+    expect(await providerRows(intent.id)).toHaveLength(2);
+    expect((await providerSum(intent.id)) + 20_000).toBe(BILL);
+    // Nothing of the payment is refundable after the shortfall is counted.
     await expectNothingRefundable(intent);
 
-    // Fully accounted for by other rows and ours, but no fact of its own
-    // refund: the same 409, no new row.
+    // Fully accounted for before the resolve: no new row.
     const full = await seedIntent();
     await completeOwnRefund(full, 20_000);
     await seedProviderRow(full, "rf_full_1", 40_000);
@@ -1261,13 +1259,13 @@ describe("1025-d (2) holds of our own refund (payment:<ref>) close only when not
       fullHold,
       "counted_against_intent",
     );
-    expect(covered.status, JSON.stringify(covered.body)).toBe(409);
-    expect(await isOpen(fullHold)).toBe(true);
+    expect(covered.status, JSON.stringify(covered.body)).toBe(200);
+    expect((await holdRow(fullHold)).resolution).toBe("counted_against_intent");
     expect(await providerRows(full.id), "no new row").toHaveLength(2);
     await expectNothingRefundable(full);
   });
 
-  it("1025-d-28 (o5iyl, rule 1119) our own refund already completed and covered everything (no provider row written): there is no fact of the hold's refund, 409, the hold stays open, no new row", async () => {
+  it("1025-d-28 our own refund already completed and covered everything (no provider row written): the hold is resolvable, no new row", async () => {
     const intent = await seedIntent();
     await completeOwnRefund(intent, BILL);
     expect(await providerRows(intent.id)).toEqual([]);
@@ -1278,14 +1276,15 @@ describe("1025-d (2) holds of our own refund (payment:<ref>) close only when not
     });
 
     const response = await resolveHold(staff, holdId, "counted_against_intent");
-    expect(response.status, JSON.stringify(response.body)).toBe(409);
-    expect(response.body.error.code).toBe("REFUND_HOLD_FACT_SHORT");
-    expect(await isOpen(holdId)).toBe(true);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const row = await holdRow(holdId);
+    expect(row.resolved_at).not.toBeNull();
+    expect(row.resolution).toBe("counted_against_intent");
     expect(await providerRows(intent.id), "no new row").toEqual([]);
     expect(fake.calls, "nothing paid by the resolve").toHaveLength(1);
   });
 
-  it("1025-d-28b (o5iyl) T100k, our R30k completed, the retry wrote the fact of the hold's refund as 70k: 70k < the hold of 100k, 409, the hold and the fact stay as they are", async () => {
+  it("1025-d-28b (o5iyl, exception to 1119) T100k, our R30k completed, the fact of the hold's refund is 70k: the hold is measured by the transaction (nothing left), it closes without a new fact", async () => {
     const intent = await seedIntent();
     await completeOwnRefund(intent, 30_000);
     const refundId = OWN(intent);
@@ -1297,12 +1296,36 @@ describe("1025-d (2) holds of our own refund (payment:<ref>) close only when not
     });
 
     const response = await resolveHold(staff, holdId, "counted_against_intent");
-    expect(response.status, JSON.stringify(response.body)).toBe(409);
-    expect(response.body.error.code).toBe("REFUND_HOLD_FACT_SHORT");
-    expect(await isOpen(holdId)).toBe(true);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
     const rows = await providerRows(intent.id);
     expect(rows, "no fictitious fact").toHaveLength(1);
     expect(rows[0]).toMatchObject({ amount_idr: "70000" });
+    await expectNothingRefundable(intent);
+  });
+
+  it("1025-d-28c (o5iyl) part of the transaction is left AND our refund is on its way: 422, the hold stays open, nothing is recorded", async () => {
+    const intent = await seedIntent();
+    await seedProviderRow(intent, "rf_c_1", 40_000);
+    await owner.query(
+      `INSERT INTO payment_refunds
+         (id, tenant_id, outlet_id, payment_intent_id, amount_idr, reason, status,
+          requested_by, approved_by, decided_at)
+       SELECT gen_random_uuid(), tenant_id, outlet_id, id, 30000, 'Pengembalian dana',
+              'approved', 'requester', 'approver', now()
+         FROM payment_intents WHERE id = $1`,
+      [intent.id],
+    );
+    const holdId = await seedHold(intent, {
+      refundId: OWN(intent),
+      kind: "synthetic_full",
+      amountIdr: BILL,
+    });
+
+    const response = await resolveHold(staff, holdId, "counted_against_intent");
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(await isOpen(holdId)).toBe(true);
+    expect(await providerRows(intent.id)).toHaveLength(1);
   });
 });
 

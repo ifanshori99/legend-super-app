@@ -1368,13 +1368,14 @@ describe("1025-B the remainder of a full refund and a refund of ours in flight",
   });
 });
 
-// legend-o5iyl (1125, rule 1119): the live-own hold of a `synthetic_full`
-// report closes as counted only when the facts on record for its refund carry
-// at least its amount. T100k, our R30k in flight: the hold is 100k; once R is
-// done the retry writes a fact of 70k (the remainder). 70k < 100k: the hold
-// stays open in full (finance decides), no fictitious fact tops it up.
-describe("1125 o5iyl a synthetic_full live-own hold with a fact below its amount stays open", () => {
-  it("o5iyl-1 T100k, R30k live then completed: the retry writes fact 70k and the hold of 100k stays open", async () => {
+// legend-o5iyl (1125): a `synthetic_full` live-own hold is measured by the
+// transaction (the official exception to 1119, CTO 2 Dec), not by its fact.
+// T100k, our R30k in flight: the hold is 100k and stays open while R runs. Once
+// R is done the retry writes a fact of 70k (the remainder); nothing is left of
+// the transaction (70k + R30k) and nothing of ours is on its way: the hold
+// closes, with no fictitious fact.
+describe("1125 o5iyl a synthetic_full live-own hold closes by the transaction, not by its fact", () => {
+  it("o5iyl-1 T100k, R30k live then completed: open while R runs; after the retry (fact 70k) the hold of 100k closes, no extra fact", async () => {
     const code = await paidCode();
     const refundId = await seedOurRefund(code, OURS, {
       status: "approved",
@@ -1397,7 +1398,7 @@ describe("1125 o5iyl a synthetic_full live-own hold with a fact below its amount
     const early = await holdsOf();
     expect(early).toHaveLength(1);
     expect(early[0]!.amount_idr).toBe(String(BILL_TOTAL));
-    expect(early[0]!.resolved_at).toBeNull();
+    expect(early[0]!.resolved_at, "open while R runs").toBeNull();
 
     await owner.query(
       `UPDATE payment_refunds SET status = 'completed',
@@ -1414,8 +1415,11 @@ describe("1125 o5iyl a synthetic_full live-own hold with a fact below its amount
     expect(await providerRows(code.id), "no fictitious fact").toHaveLength(1);
     const after = await holdsOf();
     expect(after, "one hold").toHaveLength(1);
-    expect(after[0]!.amount_idr, "held in full").toBe(String(BILL_TOTAL));
-    expect(after[0]!.resolved_at, "still open: 70k < 100k").toBeNull();
+    expect(after[0]!.amount_idr).toBe(String(BILL_TOTAL));
+    expect(
+      after[0]!.resolved_at,
+      "closed: nothing left, R is final",
+    ).not.toBeNull();
   });
 });
 
