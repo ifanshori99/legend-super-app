@@ -598,10 +598,11 @@ export async function calculateServiceChargePoolAllocations(
  * deadlock. Once both rows are locked the run must be a regular run of the
  * legal entity that owns the pool's outlet, and its period must cover the
  * whole pool period; otherwise 409 and nothing moves.
- * legend-tz9hb: this only records `payroll_run_id`. The pool money is not yet
- * in any payslip or run total, so simulate and lock refuse a run that holds a
- * distributed pool, and a reversal restores the pool to approved once (see
- * payroll-run-service-charge.ts). Follow-up: wire the total into the slips.
+ * legend-uqa8l: this records `payroll_run_id`; the next simulation turns each
+ * allocation into a taxable service charge line of the slip, lock checks the
+ * slips against the pool, and a reversal restores the pool to approved once
+ * (see payroll-run-service-charge.ts). A pool that must not go with this run
+ * is let go with `releaseServiceChargePoolFromRun`.
  */
 export async function distributeServiceChargePoolToRun(
   context: ScopedTenantContext,
@@ -689,6 +690,77 @@ export async function distributeServiceChargePoolToRun(
       hrisAuditEntry(context, actorUserId, now, {
         outletId: row.outletId,
         action: "payroll.service_charge_pool.distributed",
+        objectType: "service_charge_pool",
+        objectId: row.id,
+        after: {
+          periodStart: row.periodStart,
+          periodEnd: row.periodEnd,
+          status: row.status,
+        },
+      }),
+      AUDIT_SAFE_FIELDS,
+    );
+    return toPool(row);
+  });
+}
+
+/**
+ * Lets a distributed pool go from a draft or simulated run: distributed ->
+ * approved with no run, so it can be handed to another run (legend-uqa8l; the
+ * way out for a run that cannot simulate with the pool). Same lock order as
+ * the distribution: pool first, then run. An approved or later run is frozen
+ * and refuses (its way out is the reversal). A simulation made before the
+ * release still holds the share, so lock refuses it as stale: no pool is paid
+ * without being held by its run.
+ */
+export async function releaseServiceChargePoolFromRun(
+  context: ScopedTenantContext,
+  actorUserId: string,
+  poolId: string,
+  now: Date = new Date(),
+): Promise<ServiceChargePool> {
+  return withTenant(db, context, async (tx) => {
+    await assertPayrollTenantCan(tx, context, actorUserId, "payroll.run");
+    const pool = await loadPool(tx, context, poolId, true);
+    const next = transitionServiceChargePool(
+      pool.status as ServiceChargePool["status"],
+      "restore",
+    );
+    if (pool.payrollRunId === null)
+      throw new PayrollError("PAYROLL_INVALID_TRANSITION");
+    const [run] = await tx
+      .select({ id: payrollRuns.id, status: payrollRuns.status })
+      .from(payrollRuns)
+      .where(
+        and(
+          eq(payrollRuns.tenantId, context.tenant.tenantId),
+          eq(payrollRuns.id, pool.payrollRunId),
+        ),
+      )
+      .limit(1)
+      .for("update");
+    if (!run) throw notFound("Payroll run");
+    if (!["draft", "simulated"].includes(run.status))
+      throw new PayrollError("PAYROLL_RUN_FROZEN");
+
+    const [row] = await tx
+      .update(serviceChargePools)
+      .set({ status: next, payrollRunId: null, updatedAt: now })
+      .where(
+        and(
+          eq(serviceChargePools.tenantId, context.tenant.tenantId),
+          eq(serviceChargePools.id, pool.id),
+          eq(serviceChargePools.status, "distributed"),
+        ),
+      )
+      .returning();
+    if (!row) throw new PayrollError("PAYROLL_INVALID_TRANSITION");
+    await recordAudit(
+      tx,
+      context,
+      hrisAuditEntry(context, actorUserId, now, {
+        outletId: row.outletId,
+        action: "payroll.service_charge_pool.released",
         objectType: "service_charge_pool",
         objectId: row.id,
         after: {

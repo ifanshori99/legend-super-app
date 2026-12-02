@@ -147,10 +147,7 @@ async function lockRunRow(
  */
 function hasUnsupportedTotals(run: PayrollRun): boolean {
   const totals = run.totals;
-  return (
-    totals !== null &&
-    (totals.reimbursementIdr > 0 || totals.serviceChargeIdr > 0)
-  );
+  return totals !== null && totals.reimbursementIdr > 0;
 }
 
 async function assertNoRapelSideEffects(
