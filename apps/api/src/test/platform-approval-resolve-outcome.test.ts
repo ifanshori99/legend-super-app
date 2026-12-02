@@ -5,7 +5,7 @@
 // disposable PostgreSQL (RLS on), like platform-approval.test.ts.
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   cafeLegendAccessFixtures,
   type ApprovalActionType,
@@ -22,6 +22,7 @@ import { setAuditWriter, type AuditEntry } from "../services/audit-writer";
 import {
   decideApprovalRequest,
   expireDueApprovalRequests,
+  cancelApprovalRequest,
   openApprovalRequest,
   resolveApprovalChainOutcome,
 } from "../services/platform-approval.service";
@@ -351,5 +352,61 @@ describe("resolveApprovalChainOutcome", () => {
     expect(await statusOf(opened.chainId)).toBe("expired");
     expect(await resolvedEvents(opened.chainId)).toHaveLength(eventsBefore);
     expect(expiredAudits(levelTwo)).toHaveLength(0);
+  });
+});
+
+// legend-mxtk6: resolve and cancel judge the deadline with one clock read after
+// the chain lock (the later of the caller's clock, the app clock and the DB
+// clock). The app clock here runs one hour behind the database: a level whose
+// deadline the DB clock already passed must expire, never stay pending or be
+// cancelled.
+describe("post-lock clock when the app clock lags the database", () => {
+  const LAG_MS = 60 * 60_000;
+
+  /** Opened 30 minutes ago with a 10 minute deadline: passed 20 minutes ago. */
+  async function dbExpiredChain(): Promise<string> {
+    const opened = await openChain({
+      now: new Date(Date.now() - 30 * 60_000),
+    });
+    return opened.chainId;
+  }
+
+  async function withLaggingAppClock<T>(
+    run: (laggingNow: Date) => Promise<T>,
+  ): Promise<T> {
+    const real = Date.now();
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => real - LAG_MS);
+    try {
+      return await run(new Date(real - LAG_MS));
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("resolve expires a level the DB clock already passed", async () => {
+    const chainId = await dbExpiredChain();
+    const outcome = await withLaggingAppClock((now) => resolve(chainId, now));
+    expect(outcome).toBe("expired");
+    expect(await statusOf(chainId)).toBe("expired");
+    expect(await resolvedEvents(chainId)).toHaveLength(1);
+  });
+
+  it("cancel expires, not cancels, a level the DB clock already passed", async () => {
+    const chainId = await dbExpiredChain();
+    const outcome = await withLaggingAppClock((now) =>
+      withTenant(db, tenantWide, (tx) =>
+        cancelApprovalRequest(tx, tenantWide, {
+          chainId,
+          sourceModule: "payment",
+          actorUserId: users.cashier,
+          now,
+        }),
+      ),
+    );
+    expect(outcome).toBe("expired");
+    expect(await statusOf(chainId)).toBe("expired");
+    const events = await resolvedEvents(chainId);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.payload).toMatchObject({ outcome: "expired" });
   });
 });
