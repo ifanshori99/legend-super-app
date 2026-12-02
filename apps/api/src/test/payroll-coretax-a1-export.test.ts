@@ -206,6 +206,13 @@ type Slip = {
   gross: number;
   bp: number | null; // terRateBp, null for annual_recalculation
   pph: number;
+  /**
+   * Part of `pph` above the pay left: an employee receivable (B8). The slip's
+   * PPh 21 owed stays `pph` (the deposit); only `pph - receivable` is withheld.
+   */
+  receivable?: number;
+  /** Earlier receivable collected from this slip's pay (pph21_receivable line). */
+  collected?: number;
   method?: "ter" | "annual_recalculation";
   /**
    * Non-taxable earning (a reimbursement line) on top of `gross`. A valid slip
@@ -324,13 +331,28 @@ function calculation(slip: Slip, dates: RunDates) {
       quantity: null,
       sourceId: null,
     });
-  if (slip.pph > 0)
+  const receivable = slip.receivable ?? 0;
+  const collected = slip.collected ?? 0;
+  const withheld = slip.pph - receivable;
+  const deductions = withheld + collected;
+  if (withheld > 0)
     lines.push({
       componentCode: "PPH21",
       name: "PPh 21",
       category: "pph21",
       kind: "deduction",
-      amountIdr: slip.pph,
+      amountIdr: withheld,
+      taxable: false,
+      quantity: null,
+      sourceId: null,
+    });
+  if (collected > 0)
+    lines.push({
+      componentCode: "PIUTANG21",
+      name: "Penagihan piutang PPh 21",
+      category: "pph21_receivable",
+      kind: "deduction",
+      amountIdr: collected,
       taxable: false,
       quantity: null,
       sourceId: null,
@@ -345,8 +367,8 @@ function calculation(slip: Slip, dates: RunDates) {
     periodEnd: dates.periodEnd,
     payDate: dates.payDate,
     grossIdr: slip.gross + nonTaxable,
-    deductionsIdr: slip.pph,
-    netIdr: slip.gross + nonTaxable - slip.pph,
+    deductionsIdr: deductions,
+    netIdr: slip.gross + nonTaxable - deductions,
     pph21Idr: slip.pph,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
@@ -361,11 +383,12 @@ function calculation(slip: Slip, dates: RunDates) {
       terRateBp: method === "ter" ? slip.bp : null,
       taxableGrossIdr: slip.gross,
       pph21Idr: slip.pph,
-      pph21WithheldIdr: slip.pph,
+      pph21WithheldIdr: withheld,
       taxAllowanceIdr: 0,
       pph21EmployerBorneIdr: 0,
       pph21RefundIdr: 0,
       pph21EmployerRefundIdr: 0,
+      ...(receivable > 0 ? { pph21ReceivableIdr: receivable } : {}),
       noTaxIdSurchargeApplied: false,
       grossSchemeBaseIdr: slip.gross,
       employerSchemeBaseIdr: 0,
@@ -384,23 +407,25 @@ function totalsFor(slips: Slip[]) {
   const nonTaxable = slips.reduce((sum, s) => sum + (s.nonTaxable ?? 0), 0);
   const gross = slips.reduce((sum, s) => sum + s.gross, 0) + nonTaxable;
   const pph = slips.reduce((sum, s) => sum + s.pph, 0);
-  const net = gross - pph;
+  const receivable = slips.reduce((sum, s) => sum + (s.receivable ?? 0), 0);
+  const collected = slips.reduce((sum, s) => sum + (s.collected ?? 0), 0);
+  const net = gross - (pph - receivable) - collected;
   return {
     employeeCount: slips.length,
     grossIdr: gross,
-    deductionsIdr: pph,
+    deductionsIdr: pph - receivable + collected,
     netIdr: net,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
     pph21Idr: pph,
-    pph21WithheldIdr: pph,
+    pph21WithheldIdr: pph - receivable,
     pph21EmployerBorneIdr: 0,
     pph21RefundIdr: 0,
     pph21EmployerRefundIdr: 0,
     pph21EmployerAllowanceRefundIdr: 0,
     loanRepaymentIdr: 0,
-    pph21ReceivableIdr: 0,
-    pph21ReceivableCollectedIdr: 0,
+    pph21ReceivableIdr: receivable,
+    pph21ReceivableCollectedIdr: collected,
     otherDeductionsIdr: 0,
     customDeductionsIdr: 0,
     serviceChargeIdr: 0,
@@ -1248,6 +1273,40 @@ describe("Coretax A1 export: Article21IncomeTax is the PPh 21 already withheld",
     expect(blocks.reduce((s, x) => s + withheld(x), 0)).toBe(sumPph(sealed));
     expect(blocks.reduce((s, x) => s + salary(x), 0)).toBe(sumGross(sealed));
     expect(file.summary?.rowCount).toBe(3);
+  });
+
+  it("[coretax-a1-article21-includes-receivable] an employee receivable (B8) is tax the employee paid: Article21IncomeTax = withheld + receivable of every slip, a later collection of it is not added again, taxable gross is unchanged", async () => {
+    const world = await makeWorld(digits(16));
+    const emp = await makeEmployee(world);
+    const other = await makeEmployee(world);
+    // June: 480_000 owed, only 380_000 withheld, 100_000 becomes a receivable.
+    const june: Slip = { ...slip12(emp), receivable: 100_000 };
+    // July: the receivable is collected from pay (open item 972): a deduction,
+    // not new tax, so it must not enter Article21IncomeTax a second time.
+    const july: Slip = { ...slip9(emp), collected: 100_000 };
+    // December: the annual recalculation leaves a receivable again.
+    const december: Slip = {
+      emp,
+      gross: 20_000_000,
+      bp: null,
+      pph: 1_234_567,
+      method: "annual_recalculation",
+      receivable: 534_567,
+    };
+    await seedRun(world, "locked", [june, slipB(other)], runDates(6));
+    await seedRun(world, "locked", [july], runDates(7));
+    await seedRun(world, "locked", [december], runDates(12));
+
+    const { xml } = await exportA1Ok(world);
+    const blocks = a1ByNik(xml);
+    const block = blocks.get(emp.nik!)!;
+    // Owed = the deposit T of each period: 480_000 + 157_500 + 1_234_567.
+    expect(withheld(block)).toBe(480_000 + 157_500 + 1_234_567);
+    // Never the cash withheld alone (that would under-report by the receivable).
+    expect(withheld(block)).not.toBe(380_000 + 157_500 + 700_000);
+    expect(salary(block)).toBe(12_000_000 + 9_000_000 + 20_000_000);
+    // Neighbour without a receivable is untouched.
+    expect(withheld(blocks.get(other.nik!)!)).toBe(80_000);
   });
 });
 
