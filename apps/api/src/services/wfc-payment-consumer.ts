@@ -56,13 +56,13 @@ import { wfcSalesEnabled } from "./wfc-sales-gate.ts";
 /** Requester of every WFC refund the system files (listed in the contract). */
 export const WFC_SYSTEM_ACTOR: SystemRefundActor = "system:wfc";
 /** Idempotency key of the late refund of one paid code (reserved prefix). */
-const WFC_LATE_REFUND_PREFIX = "wfc-late-refund:";
+export const WFC_LATE_REFUND_PREFIX = "wfc-late-refund:";
 export const wfcLateRefundKey = (intentId: string) =>
   `${WFC_LATE_REFUND_PREFIX}${intentId}`;
 /** How long after a hold ends the sweep leaves a paid code to the consumer. */
 export const WFC_SETTLE_GRACE_MS = 15 * 60_000;
 
-const PAID_INTENT_STATUSES = ["paid", "partially_refunded"] as const;
+export const PAID_INTENT_STATUSES = ["paid", "partially_refunded"] as const;
 const LOCK_NOT_AVAILABLE = "55P03";
 const DEADLOCK_DETECTED = "40P01";
 const SWEEP_BATCH = 100;
@@ -131,7 +131,7 @@ const lateRefundRequest = (intentId: string) => ({
  * P2): a pass that is cancelled later (W3) never gets a full automatic refund
  * from a replayed event or the sweep; its money follows the cancellation rule.
  */
-async function closeLateRefund(
+export async function closeLateRefund(
   tx: Tx,
   context: ScopedTenantContext,
   intentId: string,
@@ -215,14 +215,14 @@ export async function fileWfcRefundRow(
 }
 
 /**
- * Files the full refund of a paid code of a claim that never got (or lost) its
- * seat. Idempotent per code (a replay returns null). Runs under the claim
- * lock; locks the intent.
+ * Files the full refund of a paid code of a claim (or monthly pass, W4) that
+ * never got (or lost) its seat. Idempotent per code (a replay returns null).
+ * Runs under the claim (pass) lock; locks the intent.
  */
-async function requestLateRefund(
+export async function requestLateRefund(
   tx: Tx,
   context: ScopedTenantContext,
-  claim: WfcClaimRow,
+  claim: Pick<WfcClaimRow, "priceIdr" | "paymentLinkId">,
   intentId: string,
   now: Date,
 ): Promise<string | null> {

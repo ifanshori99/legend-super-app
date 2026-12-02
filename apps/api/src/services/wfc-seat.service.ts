@@ -47,6 +47,7 @@ import { db } from "../db/index.ts";
 import { facilityProducts } from "../db/schema/facility.ts";
 import { approvalRequests } from "../db/schema/platform-approval.ts";
 import { floorZones } from "../db/schema/floor.ts";
+import { wfcMemberships } from "../db/schema/wfc-membership.ts";
 import { wfcSeatReservations, wfcSeats } from "../db/schema/wfc-seat.ts";
 import {
   wfcBusinessSettings,
@@ -115,6 +116,7 @@ function toWfcProduct(row: ProductRow): WfcProduct {
             seatFeeIdr: row.seatFeeIdr,
             creditIdr: row.creditIdr,
             durationMinutes: row.durationMinutes,
+            visits: row.wfcKind === "monthly" ? row.sessions : null,
           },
     updatedAt: row.updatedAt.toISOString(),
   });
@@ -646,8 +648,9 @@ export async function putWfcHourlyQuotas(
 
 /**
  * Sets (or clears) the WFC split of a `single`, till-unlinked product of a
- * coworking facility. The price becomes seat fee + credit and the product is
- * switched off. A product a claim already references keeps its split's kind.
+ * coworking facility. The price becomes seat fee + credit (monthly: seat fee +
+ * credit x visits, kept in `sessions`) and the product is switched off. A
+ * product a claim or a monthly pass already references keeps its split's kind.
  */
 export async function setWfcProduct(
   context: ScopedTenantContext,
@@ -679,7 +682,7 @@ export async function setWfcProduct(
       (facility.type !== "coworking" ||
         existing.type !== "single" ||
         existing.menuItemId !== null ||
-        existing.sessions !== 1 ||
+        (existing.wfcKind === null && existing.sessions !== 1) ||
         existing.maxPerDay !== null)
     )
       throw new HttpError(
@@ -708,7 +711,19 @@ export async function setWfcProduct(
           ),
         )
         .limit(1);
-      if (claim)
+      const [pass] = claim
+        ? [claim]
+        : await tx
+            .select({ id: wfcMemberships.id })
+            .from(wfcMemberships)
+            .where(
+              and(
+                eq(wfcMemberships.tenantId, context.tenant.tenantId),
+                eq(wfcMemberships.productId, existing.id),
+              ),
+            )
+            .limit(1);
+      if (pass)
         throw new HttpError(
           409,
           "WFC_PRODUCT_IN_USE",
@@ -718,7 +733,11 @@ export async function setWfcProduct(
     const [row] = await tx
       .update(facilityProducts)
       .set({
-        ...(wfc !== null && { priceIdr: idr(wfc.seatFeeIdr + wfc.creditIdr) }),
+        ...(wfc !== null && {
+          priceIdr: idr(wfc.seatFeeIdr + wfc.creditIdr * (wfc.visits ?? 1)),
+        }),
+        // A monthly pass keeps its visits in `sessions`; every other kind is 1.
+        sessions: wfc?.visits ?? 1,
         wfcKind: wfc?.kind ?? null,
         wfcAccess: wfc?.access ?? null,
         seatFeeIdr: wfc === null ? null : idr(wfc.seatFeeIdr),

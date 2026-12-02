@@ -20,13 +20,24 @@ const nonnegativeIdr = idrSchema.refine((value) => value >= 0);
 
 /** Longest seat reservation: one day. */
 export const WFC_MAX_RESERVATION_MINUTES = 24 * 60;
+/** Days of one monthly period, start day included (W4, most restrictive). */
+export const WFC_MONTHLY_PERIOD_DAYS = 30;
+/** Most visits a monthly period may carry (one visit per day). */
+export const WFC_MAX_MONTHLY_VISITS = WFC_MONTHLY_PERIOD_DAYS;
 /** Cells of one week: 7 days of 24 hours. */
 export const WFC_QUOTA_CELLS = 7 * 24;
 /** Most seats one quota cell may hold (the active WFC seats cap it further). */
 export const WFC_MAX_QUOTA_SEATS = 1000;
 
-/** The monthly pass joins with card W4. */
-export const wfcProductKindSchema = z.enum(["day_pass", "seat_reservation"]);
+/**
+ * `monthly` (card W4): a prepaid period of `WFC_MONTHLY_PERIOD_DAYS` days with
+ * N visits, off-peak only; each visit is a seat claim of the same kind.
+ */
+export const wfcProductKindSchema = z.enum([
+  "day_pass",
+  "seat_reservation",
+  "monthly",
+]);
 export type WfcProductKind = z.infer<typeof wfcProductKindSchema>;
 
 /** `off_peak` = outside the peak schedule only, `all_day` = any hour. */
@@ -75,31 +86,51 @@ export const wfcHourlyQuotaSchema = z.strictObject({
 });
 export type WfcHourlyQuota = z.infer<typeof wfcHourlyQuotaSchema>;
 
-/** The split of a WFC product; the price is always seat fee + credit. */
+/**
+ * The split of a WFC product; the price is always seat fee + credit, and for a
+ * monthly pass seat fee + credit x visits (the credit of every visit is paid
+ * up front).
+ */
 export const wfcProductSplitSchema = z
   .strictObject({
     kind: wfcProductKindSchema,
     access: wfcAccessSchema,
-    /** Seat fee, recognised when the slot starts. */
+    /** Seat fee (of the whole period for a monthly pass). */
     seatFeeIdr: positiveIdr,
-    /** Food and drink credit; a pass without credit is not sold (release 1). */
+    /** Food and drink credit (per visit for a monthly pass); never 0 (release 1). */
     creditIdr: positiveIdr,
-    /** Slot length in minutes: required for a seat reservation, else null. */
+    /** Slot length in minutes (a visit's for a monthly pass); null for a day pass. */
     durationMinutes: z
       .number()
       .int()
       .min(1)
       .max(WFC_MAX_RESERVATION_MINUTES)
       .nullable(),
+    /** Visits of one monthly period; null for any other kind. */
+    visits: z
+      .number()
+      .int()
+      .min(1)
+      .max(WFC_MAX_MONTHLY_VISITS)
+      .nullable()
+      .default(null),
   })
   .refine(
-    (value) =>
-      (value.kind === "seat_reservation") === (value.durationMinutes !== null),
+    (value) => (value.kind !== "day_pass") === (value.durationMinutes !== null),
     {
-      message: "Durasi wajib diisi untuk reservasi kursi, dan hanya untuk itu.",
+      message:
+        "Durasi wajib diisi untuk reservasi kursi dan bulanan, dan hanya untuk itu.",
       path: ["durationMinutes"],
     },
-  );
+  )
+  .refine((value) => (value.kind === "monthly") === (value.visits !== null), {
+    message: "Jumlah kunjungan wajib diisi untuk bulanan, dan hanya untuk itu.",
+    path: ["visits"],
+  })
+  .refine((value) => value.kind !== "monthly" || value.access === "off_peak", {
+    message: "Bulanan hanya untuk jam sepi.",
+    path: ["access"],
+  });
 export type WfcProductSplit = z.infer<typeof wfcProductSplitSchema>;
 
 export const wfcProductSchema = z.strictObject({

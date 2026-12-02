@@ -147,7 +147,7 @@ const paymentUnavailable = () =>
     "Pembayaran QRIS sedang tidak tersedia. Coba lagi nanti.",
   );
 
-function assertCloud(): void {
+export function assertCloud(): void {
   if (wfcEdgeProcess())
     throw new HttpError(
       403,
@@ -156,7 +156,7 @@ function assertCloud(): void {
     );
 }
 
-function memberProfileId(scope: MemberScope): string {
+export function memberProfileId(scope: MemberScope): string {
   if (scope.customerProfileId === null)
     throw new HttpError(
       404,
@@ -168,9 +168,9 @@ function memberProfileId(scope: MemberScope): string {
 
 // ---- Clock ------------------------------------------------------------------
 
-type OutletClock = { timeZone: string };
+export type OutletClock = { timeZone: string };
 
-async function loadOutletClock(
+export async function loadOutletClock(
   tx: Tx,
   context: ScopedTenantContext,
   outletId: string,
@@ -190,7 +190,7 @@ async function loadOutletClock(
 }
 
 /** Local calendar date (YYYY-MM-DD) of an instant. */
-function localDate(instant: Date, timeZone: string): string {
+export function localDate(instant: Date, timeZone: string): string {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
@@ -267,12 +267,13 @@ export type WfcSlot = {
 };
 
 /**
- * The real slot of a hold. A seat reservation starts at `startsAt` (whole
- * minute, not in the past) and lasts the product's minutes, all of them inside
- * the facility's open hours of that day. A day pass runs from the first opening
- * of `date` (or now, today) to the last closing; its start must be open.
+ * The real slot of a hold. A seat reservation (or a monthly visit, W4) starts
+ * at `startsAt` (whole minute, not in the past) and lasts the product's
+ * minutes, all of them inside the facility's open hours of that day. A day
+ * pass runs from the first opening of `date` (or now, today) to the last
+ * closing; its start must be open.
  */
-function planSlot(
+export function planSlot(
   product: ProductRow,
   input: { startsAt?: string; date?: string },
   hours: readonly FacilityDayHours[] | null,
@@ -290,7 +291,7 @@ function planSlot(
   let date: string;
   let startMinute: number;
   let endMinute: number;
-  if (product.wfcKind === "seat_reservation") {
+  if (product.wfcKind !== "day_pass") {
     if (input.startsAt === undefined || product.durationMinutes === null)
       throw slotInvalid("Reservasi kursi butuh jam mulai.");
     const startsAt = new Date(input.startsAt);
@@ -337,7 +338,7 @@ function planSlot(
   const dayOfWeek = wallClockAt(startsAt, clock.timeZone).dayOfWeek;
   const openMinutes = dayBitmap(windows, dayOfWeek);
   const mustBeOpen =
-    product.wfcKind === "seat_reservation"
+    product.wfcKind !== "day_pass"
       ? Array.from(
           { length: endMinute - startMinute },
           (_, i) => startMinute + i,
@@ -349,7 +350,7 @@ function planSlot(
 }
 
 /** Peak minutes of the slot by the zone's Wi-Fi peak schedule; null = no schedule. */
-async function slotPeakMinutes(
+export async function slotPeakMinutes(
   tx: Tx,
   context: ScopedTenantContext,
   outletId: string,
@@ -384,10 +385,10 @@ async function slotPeakMinutes(
 
 // ---- Seats and quota --------------------------------------------------------
 
-type SeatCandidate = { id: string; code: string; zoneId: string };
+export type SeatCandidate = { id: string; code: string; zoneId: string };
 
 /** Active seats in active WFC zones of the outlet, by code. */
-async function sellableSeats(
+export async function sellableSeats(
   tx: Tx,
   context: ScopedTenantContext,
   outletId: string,
@@ -419,7 +420,7 @@ const activeClaim = () =>
   inArray(wfcSeatReservations.status, [...WFC_ACTIVE_RESERVATION_STATUSES]);
 
 /** Claims of the outlet that hold a seat somewhere in [from, to). */
-async function claimsOverlapping(
+export async function claimsOverlapping(
   tx: Tx,
   context: ScopedTenantContext,
   outletId: string,
@@ -450,7 +451,7 @@ async function claimsOverlapping(
  * min(quota cell, active WFC seats, approved `wfc_seats`). Caller holds
  * `lockOutletSeats`.
  */
-async function assertQuota(
+export async function assertQuota(
   tx: Tx,
   context: ScopedTenantContext,
   outletId: string,
@@ -488,7 +489,7 @@ async function assertQuota(
  * Fails closed unless the outlet's QRIS rule selects a gateway that is up and
  * lists QRIS at the price (pattern of reservation-deposit-payment.ts).
  */
-async function assertQrisReady(
+export async function assertQrisReady(
   context: ScopedTenantContext,
   outletId: string,
   amountIdr: number,
@@ -571,7 +572,7 @@ async function issueQris(
   }
 }
 
-function toCode(intent: {
+export function toCode(intent: {
   id: string;
   amountIdr: number;
   status: string;
@@ -636,10 +637,11 @@ function toSaleProduct(row: ProductRow): WfcSaleProduct {
     seatFeeIdr: row.seatFeeIdr,
     creditIdr: row.creditIdr,
     durationMinutes: row.durationMinutes,
+    visits: row.wfcKind === "monthly" ? row.sessions : null,
   });
 }
 
-function toClaim(
+export function toClaim(
   row: ClaimRow,
   seatCode: string,
   payment: WfcPaymentCode | null,
@@ -666,7 +668,7 @@ function toClaim(
   });
 }
 
-async function seatCodeOf(
+export async function seatCodeOf(
   tx: Tx,
   context: ScopedTenantContext,
   seatId: string,
@@ -812,7 +814,10 @@ async function loadSaleProduct(
     row.wfcKind === null ||
     row.wfcAccess === null ||
     row.seatFeeIdr === null ||
-    row.creditIdr === null
+    row.creditIdr === null ||
+    // A monthly pass is bought as a period (wfc-membership.service.ts); its
+    // visits are booked on the pass, never held one by one here.
+    row.wfcKind === "monthly"
   )
     throw notFound("Produk WFC");
   return row;

@@ -53,6 +53,7 @@ export * from "./facility-pos-ticket";
 
 // WFC min-spend reminder outbox for guests without an account (legend-qr3sd).
 export * from "./wfc-guest-reminder";
+export * from "./wfc-membership";
 export * from "./hris";
 // HRIS PTKP status history per tax year (bead 1223).
 export * from "./hris-ptkp-history";

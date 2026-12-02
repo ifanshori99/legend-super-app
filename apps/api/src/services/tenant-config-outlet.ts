@@ -512,6 +512,8 @@ const facilitiesHandler: SectionHandler = {
                 seatFeeIdr: row.seatFeeIdr,
                 creditIdr: row.creditIdr,
                 durationMinutes: row.durationMinutes,
+                // W4: a monthly product's visits are its sessions.
+                visits: row.wfcKind === "monthly" ? row.sessions : null,
               }),
             }),
       });
@@ -757,16 +759,18 @@ const facilitiesHandler: SectionHandler = {
           (item.maxPerDay === null || between(item.maxPerDay, 1, 10)),
         `Product "${item.name}": priceIdr must be >= 0, sessions 1-100 and maxPerDay empty or 1-10.`,
       );
-      // 1270 W1: the same rules as setWfcProduct.
+      // 1270 W1: the same rules as setWfcProduct. W4: a monthly product has
+      // `visits` sessions, priced seat fee + credit x visits.
       const { wfc } = item;
+      const visits = wfc?.visits ?? 1;
       ensure(
         wfc === undefined ||
           (facility.type === "coworking" &&
             item.type === "single" &&
-            item.sessions === 1 &&
+            item.sessions === visits &&
             item.maxPerDay === null &&
-            item.priceIdr === wfc.seatFeeIdr + wfc.creditIdr),
-        `Product "${item.name}": a WFC product is a single coworking product priced seat fee + credit.`,
+            item.priceIdr === wfc.seatFeeIdr + wfc.creditIdr * visits),
+        `Product "${item.name}": a WFC product is a single coworking product priced seat fee + credit x visits.`,
       );
       const [existing] = await tx
         .select({ id: facilityProducts.id })
