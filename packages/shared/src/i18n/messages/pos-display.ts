@@ -125,5 +125,6 @@ export const posDisplayMessages = {
     edcCard: "Kartu (EDC)",
     edcQris: "QRIS (EDC)",
     points: "Poin",
+    wfcCredit: "Kredit WFC",
   },
 };

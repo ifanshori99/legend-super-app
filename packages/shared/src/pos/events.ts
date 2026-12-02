@@ -189,6 +189,12 @@ export const orderPaidPayloadSchema = z
     paidEdcIdr: nonnegativeIdr,
     paidPointsIdr: nonnegativeIdr,
     /**
+     * W11: the WFC pass credit that paid food and drink (Dr customer_deposit,
+     * the pass money was parked there when the pass was sold). Absent in older
+     * events: zero. Never cash, change or points.
+     */
+    paidWfcCreditIdr: nonnegativeIdr.default(idr(0)),
+    /**
      * legend-9pz9: the reservation DP applied to this sale (the order's
      * `depositAppliedIdr`). Not a tender: the tenders settle the rest.
      */
@@ -274,6 +280,7 @@ export const orderPaidPayloadSchema = z
       ["paidGatewayIdr", "gateway"],
       ["paidEdcIdr", "edc"],
       ["paidPointsIdr", "points"],
+      ["paidWfcCreditIdr", "wfc_credit"],
     ] as const)
       if (Number(payload[key]) !== bucketSum(payload.tenders, bucket))
         ctx.addIssue({
@@ -361,6 +368,8 @@ export const orderRefundedPayloadSchema = z
     refundGatewayIdr: nonnegativeIdr,
     refundEdcIdr: nonnegativeIdr,
     refundPointsIdr: nonnegativeIdr,
+    /** W11: the credit of a refunded sale goes back to the pass, never to money. */
+    refundWfcCreditIdr: nonnegativeIdr.default(idr(0)),
     lines: z.array(tenderLineSchema),
     /** Original gateway DP methods, separate from POS tenders. */
     depositLines: z
@@ -415,6 +424,7 @@ export const orderRefundedPayloadSchema = z
       ["refundGatewayIdr", "gateway"],
       ["refundEdcIdr", "edc"],
       ["refundPointsIdr", "points"],
+      ["refundWfcCreditIdr", "wfc_credit"],
     ] as const)
       if (
         Number(payload[key]) !==

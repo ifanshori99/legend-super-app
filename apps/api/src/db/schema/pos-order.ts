@@ -316,7 +316,7 @@ export const posOrderTenders = pgTable(
     ),
     check(
       "pos_order_tenders_method_check",
-      sql`${table.method} IN ('cash', 'qris', 'va', 'ewallet', 'card', 'edc_card', 'edc_qris', 'points')`,
+      sql`${table.method} IN ('cash', 'qris', 'va', 'ewallet', 'card', 'edc_card', 'edc_qris', 'points', 'wfc_credit')`,
     ),
     check(
       "pos_order_tenders_provider_check",

@@ -23,6 +23,7 @@ import type {
   PosShift,
   PosShiftWithFigures,
   PosTender,
+  PosTenderMethod,
   TenderBucket,
 } from "./schemas.ts";
 
@@ -38,7 +39,9 @@ function nonNegative(amount: Idr, label: string): Idr {
  * hand, gateway clearing, EDC clearing) plus the loyalty liability for points,
  * so a tender method never silently disappears from the journal.
  */
-export function tenderBucket(method: PaymentMethod): TenderBucket {
+export function tenderBucket(
+  method: PaymentMethod | PosTenderMethod,
+): TenderBucket {
   switch (method) {
     case "cash":
       return "cash";
@@ -52,6 +55,8 @@ export function tenderBucket(method: PaymentMethod): TenderBucket {
       return "edc";
     case "points":
       return "points";
+    case "wfc_credit":
+      return "wfc_credit";
     default:
       // Vouchers are a discount line before the total, never a tender; any
       // other method has no accounting bucket and must fail closed.
@@ -132,6 +137,7 @@ export function summarizeTenders(tenders: readonly PosTender[]): TenderSummary {
       gateway: bucket("gateway"),
       edc: bucket("edc"),
       points: bucket("points"),
+      wfc_credit: bucket("wfc_credit"),
     },
     byMethod,
     changeIdr: sumIdr(
@@ -366,7 +372,7 @@ export function assertRefundWithinPaid(
 export function refundAllocation(
   tenders: readonly PosTender[],
   amountIdr: Idr,
-): Array<{ method: PaymentMethod; amountIdr: Idr }> {
+): Array<{ method: PaymentMethod | PosTenderMethod; amountIdr: Idr }> {
   const captured = capturedTenders(tenders).filter(
     (tender) => Number(tender.amountIdr) > 0,
   );

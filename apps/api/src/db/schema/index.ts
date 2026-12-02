@@ -52,6 +52,7 @@ export * from "./facility-entitlement";
 export * from "./facility-pos-ticket";
 
 // WFC min-spend reminder outbox for guests without an account (legend-qr3sd).
+export * from "./wfc-credit";
 export * from "./wfc-guest-reminder";
 export * from "./wfc-membership";
 export * from "./hris";

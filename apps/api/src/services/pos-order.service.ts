@@ -152,6 +152,7 @@ import {
   restorePointsTenders,
 } from "./pos-points-restore.ts";
 import { assertNoActiveQrisHold } from "./pos-qris-hold.ts";
+import { restoreWfcCreditTenders } from "./wfc-credit.service.ts";
 import { lockTableLiveState } from "./table-session.service.ts";
 import {
   evaluatePacingIfStale,
@@ -1745,6 +1746,7 @@ export async function completePosOrder(
         paidGatewayIdr: bucket("gateway"),
         paidEdcIdr: bucket("edc"),
         paidPointsIdr: bucket("points"),
+        paidWfcCreditIdr: bucket("wfc_credit"),
         // legend-9pz9: the DP applied to the sale (Dr customer_deposit).
         paidDepositIdr: order.depositAppliedIdr,
         tenders: captured.map((tender) => ({
@@ -2010,7 +2012,7 @@ export async function voidPosOrder(
             eq(posOrderTenders.status, "authorized"),
           ),
         );
-      if (pointsOnly)
+      if (pointsOnly) {
         await restorePointsTenders(tx, context, {
           orderId: order.id,
           outletId,
@@ -2018,6 +2020,14 @@ export async function voidPosOrder(
           actorUserId: caller.userId,
           now,
         });
+        await restoreWfcCreditTenders(tx, context, {
+          orderId: order.id,
+          outletId,
+          tenders,
+          actorUserId: caller.userId,
+          now,
+        });
+      }
       await posOrderPromoPort().release(tx, context, {
         orderId: order.id,
         reason: input.reason,
