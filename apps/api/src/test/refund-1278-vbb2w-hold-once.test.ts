@@ -403,7 +403,12 @@ const REF = "refund_recon_holds";
 async function seedHold(
   d: Deposit,
   amount: number,
-  opts: { kind?: string; reason?: string; ref?: string | null } = {},
+  opts: {
+    kind?: string;
+    reason?: string;
+    ref?: string | null;
+    id?: string;
+  } = {},
 ) {
   const kind = opts.kind ?? "synthetic_full";
   await owner.query(
@@ -415,7 +420,8 @@ async function seedHold(
       seededTenantId,
       d.intentId,
       randomUUID(),
-      kind === "synthetic_full" ? d.providerRef : `rf_${randomUUID()}`,
+      opts.id ??
+        (kind === "synthetic_full" ? d.providerRef : `rf_${randomUUID()}`),
       kind,
       opts.ref === undefined ? d.providerRef : opts.ref,
       amount,
@@ -436,10 +442,10 @@ async function seedOwnRefund(
     `INSERT INTO payment_refunds
        (id, tenant_id, outlet_id, payment_intent_id, amount_idr, reason, status,
         requested_by, approved_by, decided_at, completed_at, payout_attempts, unallocated_fund_id)
-     VALUES ($1, $2, $3, $4, $5, 'Pengembalian dana 1278-vbb2w', $6,
-             'requester', CASE WHEN $6 = 'pending' THEN NULL ELSE 'approver' END,
-             CASE WHEN $6 = 'pending' THEN NULL ELSE now() END,
-             CASE WHEN $6 = 'completed' THEN now() END, 0, $7)`,
+     VALUES ($1, $2, $3, $4, $5, 'Pengembalian dana 1278-vbb2w', $6::varchar,
+             'requester', CASE WHEN $6::varchar = 'pending' THEN NULL ELSE 'approver' END,
+             CASE WHEN $6::varchar = 'pending' THEN NULL ELSE now() END,
+             CASE WHEN $6::varchar = 'completed' THEN now() END, 0, $7)`,
     [
       randomUUID(),
       seededTenantId,
@@ -514,7 +520,7 @@ describe("1278 vbb2w: an open synthetic_full hold takes our live refund once", (
     const d = await openSessionDeposit();
     await seedOwnRefund(d, 30_000, "pending");
     await seedHold(d, 30_000);
-    await seedHold(d, 30_000);
+    await seedHold(d, 30_000, { id: `${d.providerRef}:top-up` });
     expect(await effectiveCredit(d.sessionId)).toBe(DP - 30_000 - 30_000);
   });
 });
