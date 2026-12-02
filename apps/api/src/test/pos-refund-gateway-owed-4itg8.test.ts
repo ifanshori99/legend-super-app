@@ -360,6 +360,10 @@ afterAll(async () => {
   await asOwner(
     async (client) => {
       await client.query(
+        "DELETE FROM payment_admin_idempotency WHERE tenant_id = $1 AND key LIKE 'pos-refund-gateway:%' AND split_part(key, ':', 3) = ANY($2::text[])",
+        [seededTenantId, intentIds],
+      );
+      await client.query(
         "DELETE FROM payment_refunds WHERE payment_intent_id = ANY($1::uuid[])",
         [intentIds],
       );
@@ -369,6 +373,7 @@ afterAll(async () => {
       );
       for (const table of [
         "pos_order_refunds",
+        "pos_deposit_refunds",
         "pos_order_tenders",
         "pos_order_approval_uses",
         "order_events",
@@ -462,9 +467,13 @@ async function owedOf(
 async function rawPosRefund(
   sale: Sale,
   lines: Record<string, unknown>[],
+  /** The refund amount of a DP-only refund (no payment lines). */
+  amountIdr?: number,
 ): Promise<string> {
   const id = randomUUID();
-  const total = lines.reduce((sum, line) => sum + Number(line.amountIdr), 0);
+  const total =
+    amountIdr ??
+    lines.reduce((sum, line) => sum + Number(line.amountIdr), 0);
   await asOwner(
     (client) =>
       client.query(
@@ -532,11 +541,16 @@ async function setRefundStatus(refundId: string, status: string) {
 }
 
 /** A refund filed by a person for the intent, after the POS refund. */
-async function handRefund(intentId: string, amountIdr: number, status: string) {
+async function handRefund(
+  intentId: string,
+  amountIdr: number,
+  status: string,
+  requestedBy: string = staff.userId,
+) {
   await owner.query(
     `INSERT INTO payment_refunds (tenant_id, outlet_id, payment_intent_id, amount_idr, reason, status, requested_by)
      VALUES ($1, $2, $3, $4, 'Refund manual uji', $5, $6)`,
-    [seededTenantId, seededOutletA, intentId, amountIdr, status, staff.userId],
+    [seededTenantId, seededOutletA, intentId, amountIdr, status, requestedBy],
   );
 }
 
@@ -699,5 +713,122 @@ describe("legend-4itg8 the POS refund response carries its gateway refunds", () 
     const sale = await qrisSale(100_000, { edc: true });
     const refund = await posRefund(sale, await refundInput(sale, 40_000));
     expect(refund.gatewayRefunds).toEqual([]);
+  });
+});
+
+describe("legend-4itg8 review: what may cover an owed part", () => {
+  /** A POS refund whose gateway request the admin then rejected. */
+  async function rejectedPosRefund(sale: Sale, amountIdr: number) {
+    const refund = await posRefund(sale, await refundInput(sale, amountIdr));
+    const filed = (await refundRows(sale.intentId)).find(
+      (row) => row.amount === String(amountIdr) && row.status === "pending",
+    );
+    await setRefundStatus(filed!.id, "failed");
+    return refund;
+  }
+
+  it("one refund of a person covers one POS refund once: the oldest first, the rest stays owed", async () => {
+    const sale = await qrisSale(100_000);
+    const first = await rejectedPosRefund(sale, 30_000);
+    const second = await rejectedPosRefund(sale, 20_000);
+    await handRefund(sale.intentId, 30_000, "pending");
+
+    expect(await owedOf(first.id)).toEqual([]);
+    expect(await owedOf(second.id)).toEqual([
+      expect.objectContaining({
+        reason: "request_failed",
+        wantedIdr: 20_000,
+        owedIdr: 20_000,
+      }),
+    ]);
+  });
+
+  it("a refund of a person made before the POS refund covers nothing of it", async () => {
+    const sale = await qrisSale(100_000);
+    await handRefund(sale.intentId, 40_000, "pending");
+    const refund = await rejectedPosRefund(sale, 40_000);
+    expect(await owedOf(refund.id)).toEqual([
+      expect.objectContaining({ owedIdr: 40_000 }),
+    ]);
+  });
+
+  it("a system refund (recovery, POS, QR) never covers it", async () => {
+    const sale = await qrisSale(100_000);
+    const refund = await rejectedPosRefund(sale, 40_000);
+    await handRefund(sale.intentId, 40_000, "pending", "system:recovery");
+    await handRefund(sale.intentId, 40_000, "completed", "system:qr");
+    expect(await owedOf(refund.id)).toEqual([
+      expect.objectContaining({ owedIdr: 40_000 }),
+    ]);
+  });
+});
+
+describe("legend-4itg8 review: a deposit (DP) part is listed too", () => {
+  /** A DP-only POS refund whose request the filer wrote and then failed. */
+  async function failedDepositPart(sale: Sale, amountIdr: number) {
+    const posRefundId = await rawPosRefund(sale, [], amountIdr);
+    const refundId = (
+      await owner.query<{ id: string }>(
+        `INSERT INTO payment_refunds (tenant_id, outlet_id, payment_intent_id, amount_idr, reason, status, requested_by, failure_reason)
+         VALUES ($1, $2, $3, $4, 'Refund POS bagian pembayaran online', 'failed', 'system:pos', 'rejected')
+         RETURNING id`,
+        [seededTenantId, seededOutletA, sale.intentId, amountIdr],
+      )
+    ).rows[0]!.id;
+    await owner.query(
+      `INSERT INTO payment_admin_idempotency (tenant_id, key, fingerprint, response)
+       VALUES ($1, $2, $3, $4::jsonb)`,
+      [
+        seededTenantId,
+        `pos-refund-gateway:${posRefundId}:${sale.intentId}`,
+        randomUUID().replaceAll("-", ""),
+        JSON.stringify({ refundId }),
+      ],
+    );
+    await asOwner(
+      (client) =>
+        client.query(
+          `INSERT INTO pos_deposit_refunds
+             (tenant_id, outlet_id, order_id, pos_refund_id, payment_intent_id, amount_idr, released_at)
+           VALUES ($1, $2, $3, $4, $5, $6, now())`,
+          [
+            seededTenantId,
+            seededOutletA,
+            ulidToUuid(sale.orderId),
+            posRefundId,
+            sale.intentId,
+            amountIdr,
+          ],
+        ),
+      { replica: true },
+    );
+    return { posRefundId, refundId };
+  }
+
+  it("a rejected DP request is listed with the DP amount, and a person's refund covers it", async () => {
+    const sale = await qrisSale(100_000);
+    const { posRefundId, refundId } = await failedDepositPart(sale, 20_000);
+    expect(await owedOf(posRefundId)).toEqual([
+      expect.objectContaining({
+        reason: "request_failed",
+        paymentIntentId: sale.intentId,
+        refundId,
+        wantedIdr: 20_000,
+        owedIdr: 20_000,
+      }),
+    ]);
+
+    await handRefund(sale.intentId, 20_000, "pending");
+    expect(await owedOf(posRefundId)).toEqual([]);
+  });
+});
+
+describe("legend-4itg8 review: who may read the list", () => {
+  it("a signed-in user without the refund read permission is refused", async () => {
+    const stranger = agent(app);
+    const email = await signUp(stranger, "Gateway Owed Stranger");
+    await verifySessionMfa(email);
+    const response = await stranger.get(LIST);
+    expect(response.status).toBe(403);
   });
 });
