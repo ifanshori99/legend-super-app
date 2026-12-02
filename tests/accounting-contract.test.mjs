@@ -986,6 +986,7 @@ describe("Posting rules (§3.19 Jurnal Otomatis)", () => {
     paidGatewayIdr: 0,
     paidEdcIdr: 0,
     paidPointsIdr: 0,
+    paidWfcCreditIdr: 0,
     discountIdr: 0,
     grossSalesIdr: 125_000,
     serviceChargeIdr: 0,
@@ -1216,6 +1217,7 @@ describe("Auto-journal receipt-first rules and late adjustment", () => {
       paidGatewayIdr: 0,
       paidEdcIdr: 0,
       paidPointsIdr: 0,
+      paidWfcCreditIdr: 0,
       discountIdr: 0,
       grossSalesIdr: 125_000,
       serviceChargeIdr: 0,
@@ -1237,6 +1239,7 @@ describe("Auto-journal receipt-first rules and late adjustment", () => {
       refundGatewayClearingIdr: 0,
       refundEdcIdr: 0,
       refundPointsIdr: 0,
+      refundWfcCreditIdr: 0,
     });
     assert.equal(sum(lines, "2107", "creditIdr"), 55_000);
     assert.equal(sum(lines, "1202", "creditIdr"), 0);
