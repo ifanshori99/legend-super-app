@@ -24,13 +24,22 @@
 //   spent on the oldest POS refund first and only on POS refunds created
 //   before it. Recovery, QR, facility and the other system refunds never cover.
 // - A DP release (`pos_deposit_refunds`) is a gateway part like a payment line.
+// - legend-e20gv: a part finance marked as paid back by transfer (an APPROVED
+//   `pos_gateway_manual_closes` row, proposed and approved by two people)
+//   leaves the owed amount by what was marked. A proposed or rejected mark
+//   changes nothing. A refund filed for the intent afterwards cannot pay it
+//   again: the intent cap holds the marked money (`refundableBalance`).
 import { and, desc, eq, or, sql } from "drizzle-orm";
 import { encodeCursor, type ScopedTenantContext } from "@starter/shared/core";
 import * as contract from "@starter/shared/payment/admin";
 import { tenderBucket } from "@starter/shared/pos";
 import type { z } from "zod";
 import { db } from "../db/index.ts";
-import { posDepositRefunds, posOrderRefunds } from "../db/schema/index.ts";
+import {
+  posDepositRefunds,
+  posGatewayManualCloses,
+  posOrderRefunds,
+} from "../db/schema/index.ts";
 import { withTenant } from "../db/tenant.ts";
 import { authorize } from "./payment-admin.service.ts";
 import { parseFollowupCursor } from "./system-refund-followup.ts";
@@ -228,6 +237,30 @@ async function coveredByPeople(
   return covered;
 }
 
+/** What approved manual closes took off each part of one POS refund (key: intent id, or `""` for the part without intent). */
+async function approvedClosesOf(
+  tx: Tx,
+  row: RefundRow,
+): Promise<Map<string, number>> {
+  const closes = await tx
+    .select({
+      paymentIntentId: posGatewayManualCloses.paymentIntentId,
+      total: sql<string>`sum(${posGatewayManualCloses.amountIdr})::text`,
+    })
+    .from(posGatewayManualCloses)
+    .where(
+      and(
+        eq(posGatewayManualCloses.tenantId, row.tenantId),
+        eq(posGatewayManualCloses.posRefundId, row.id),
+        eq(posGatewayManualCloses.status, "approved"),
+      ),
+    )
+    .groupBy(posGatewayManualCloses.paymentIntentId);
+  return new Map(
+    closes.map((close) => [close.paymentIntentId ?? "", Number(close.total)]),
+  );
+}
+
 /** The owed gateway parts of one POS refund row. */
 async function itemsOf(
   tx: Tx,
@@ -242,7 +275,9 @@ async function itemsOf(
     refundedAt: row.refundedAt.toISOString(),
   };
   const items: Item[] = [];
-  if (withoutIntent > 0)
+  const closed = await approvedClosesOf(tx, row);
+  const noIntentOwed = withoutIntent - (closed.get("") ?? 0);
+  if (noIntentOwed > 0)
     items.push(
       contract.posGatewayRefundFollowupViewSchema.parse({
         ...base,
@@ -251,7 +286,7 @@ async function itemsOf(
         reason: "no_intent",
         wantedIdr: withoutIntent,
         filedIdr: 0,
-        owedIdr: withoutIntent,
+        owedIdr: noIntentOwed,
       }),
     );
   for (const [intentId, wanted] of byIntent) {
@@ -259,7 +294,8 @@ async function itemsOf(
     if (!own || own.owedIdr <= 0) continue;
     const covered =
       (await coveredByPeople(tx, row, intentId, cache)).get(row.id) ?? 0;
-    const owed = own.owedIdr - Math.min(own.owedIdr, covered);
+    const owed =
+      own.owedIdr - Math.min(own.owedIdr, covered) - (closed.get(intentId) ?? 0);
     if (owed <= 0) continue;
     items.push(
       contract.posGatewayRefundFollowupViewSchema.parse({
@@ -274,6 +310,20 @@ async function itemsOf(
     );
   }
   return items;
+}
+
+/**
+ * legend-e20gv: what one part of one POS refund (per intent, or `null` for the
+ * part without intent) still owes right now, derived exactly like the list. The
+ * caller holds the locks that make it final (order, intent).
+ */
+export async function owedPartOf(
+  tx: Tx,
+  row: RefundRow,
+  paymentIntentId: string | null,
+): Promise<Item | null> {
+  const items = await itemsOf(tx, row, new Map());
+  return items.find((item) => item.paymentIntentId === paymentIntentId) ?? null;
 }
 
 /**

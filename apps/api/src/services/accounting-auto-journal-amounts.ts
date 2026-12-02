@@ -93,6 +93,7 @@ import {
   paymentUnallocatedFunds,
   pointLedger,
   posDepositRefunds,
+  posGatewayManualCloses,
   posOrderRefunds,
   posOrderVoids,
   posOrders,
@@ -180,6 +181,8 @@ export const AUTO_JOURNAL_EVENTS = [
   "payment.refunded",
   // legend-tlm3h
   "payment.provider_refunded",
+  // legend-e20gv
+  "payment.pos_gateway_manual_refunded",
   "reservation.cancelled",
   "reservation.no_show",
   "cashier_shift.closed",
@@ -424,6 +427,17 @@ const paymentProviderRefundedSchema = z.object({
   refundedAt: time.optional(),
 });
 
+// legend-e20gv: the event carries ids and the amount; the journal is judged from
+// the approved `pos_gateway_manual_closes` row (the authority).
+const paymentPosGatewayManualRefundedSchema = z.object({
+  closeId: z.string().uuid(),
+  posRefundId: z.string().uuid(),
+  paymentIntentId: z.string().uuid().nullable(),
+  amountIdr: idr,
+  debitAccount: z.enum(["customer_deposit", "gateway_clearing"]),
+  approvedAt: time.optional(),
+});
+
 const reservationClosedSchema = z.object({
   reservationId: z.string().uuid(),
   depositForfeitedIdr: idr.nonnegative(),
@@ -512,6 +526,7 @@ const PAYMENT_SCHEMAS = {
   "payment.funds_unallocated": fundsUnallocatedSchema,
   "payment.refunded": paymentRefundedSchema,
   "payment.provider_refunded": paymentProviderRefundedSchema,
+  "payment.pos_gateway_manual_refunded": paymentPosGatewayManualRefundedSchema,
 } as const;
 
 /**
@@ -625,7 +640,8 @@ export function storedEventOf(event: {
     case "payment.paid":
     case "payment.funds_unallocated":
     case "payment.refunded":
-    case "payment.provider_refunded": {
+    case "payment.provider_refunded":
+    case "payment.pos_gateway_manual_refunded": {
       const payload = PAYMENT_SCHEMAS[event.name].parse(event.payload);
       if (event.outletId === null)
         throw new AutoJournalPayloadInvalid(
@@ -845,6 +861,9 @@ export function autoJournalKeyOf(stored: StoredAutoJournalEvent): string {
     // event is replayed.
     case "payment.provider_refunded":
       return boundedKey(`aj:provider-refund:${String(p.providerRefundId)}`);
+    // legend-e20gv: one journal per approved manual close.
+    case "payment.pos_gateway_manual_refunded":
+      return boundedKey(`aj:pos-gateway-manual:${String(p.closeId)}`);
     case "reservation.cancelled":
     case "reservation.no_show":
       return boundedKey(`aj:dp-forfeit:${String(p.reservationId)}`);
@@ -3419,6 +3438,74 @@ export async function autoJournalFactOf(
         sourceId: p.providerRefundId,
         outletId: refund.outletId,
         moneyTime: refund.createdAt,
+      };
+    }
+    case "payment.pos_gateway_manual_refunded": {
+      const p = paymentPosGatewayManualRefundedSchema.parse(stored.payload);
+      if (p.amountIdr <= 0) return null;
+      const [close] = await tx
+        .select()
+        .from(posGatewayManualCloses)
+        .where(
+          and(
+            eq(posGatewayManualCloses.tenantId, tenantId),
+            eq(posGatewayManualCloses.id, p.closeId),
+          ),
+        );
+      // Restrictive: only an approved transfer close of this very event books.
+      if (
+        !close ||
+        close.status !== "approved" ||
+        close.method !== "transfer" ||
+        close.decidedAt === null ||
+        close.debitAccount !== p.debitAccount ||
+        Number(close.amountIdr) !== p.amountIdr ||
+        close.posRefundId !== p.posRefundId ||
+        close.paymentIntentId !== p.paymentIntentId ||
+        close.outletId !== stored.outletId
+      )
+        throw new AutoJournalPayloadInvalid(
+          "Manual close of the event is not approved or differs from it",
+        );
+      // The transfer clears what the POS refund journal credited: that journal
+      // stands first (a payout never books against nothing).
+      const refundState = await backingStateOf(tx, tenantId, {
+        kind: "posRefund",
+        refundId: close.posRefundId,
+      });
+      if (refundState === "pending")
+        throw new AutoJournalSalePending("POS refund journal is not posted yet");
+      if (refundState === "none")
+        throw new AutoJournalSaleMissing("POS refund journal will never post");
+      if (close.debitAccount === "customer_deposit") {
+        if (close.paymentIntentId === null)
+          throw new AutoJournalPayloadInvalid(
+            "A close without payment intent never debits customer_deposit",
+          );
+        const receipt = await backingStateOf(tx, tenantId, {
+          kind: "intent",
+          intentId: close.paymentIntentId,
+        });
+        if (receipt === "pending")
+          throw new AutoJournalReceiptPending(
+            "Receipt behind a manual refund is not booked yet",
+          );
+        if (receipt === "none")
+          throw new AutoJournalPayloadInvalid(
+            "Receipt behind a manual refund will never be booked",
+          );
+      }
+      const deposit = close.debitAccount === "customer_deposit";
+      return {
+        ruleEvent: "payment.pos_gateway_manual_refunded",
+        amounts: {
+          depositIdr: deposit ? p.amountIdr : 0,
+          clearingIdr: deposit ? 0 : p.amountIdr,
+          amountIdr: p.amountIdr,
+        },
+        sourceId: close.id,
+        outletId: close.outletId,
+        moneyTime: close.decidedAt,
       };
     }
     case "reservation.cancelled":
