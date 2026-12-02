@@ -98,7 +98,10 @@ import {
   type PosCaller,
 } from "./pos-order-support.ts";
 import { requestPosRefundGatewayPart } from "./pos-refund-gateway.ts";
-import { refundPosTicketsOfRefundedLines } from "./facility-pos-tickets.ts";
+import {
+  assertPosTicketRefundAmount,
+  refundPosTicketsOfRefundedLines,
+} from "./facility-pos-tickets.ts";
 import {
   depositRefundedByPosRefund,
   depositRefundedOfOrder,
@@ -1165,10 +1168,18 @@ export async function refundPosOrder(
         refundedNow.set(entry.itemId, entry.quantity);
       }
       // 936 D: a returned ticket line refunds its ticket (a used one refuses);
-      // money without any item on a bill with an issued ticket is refused.
-      await refundPosTicketsOfRefundedLines(tx, context, {
+      // money without any item on a bill with an issued ticket is refused. A
+      // swap replacement stands for its original line (F6a).
+      const tickets = await refundPosTicketsOfRefundedLines(tx, context, {
         orderId: order.id,
-        itemIds: [...refundedNow.keys()],
+        itemIds: [
+          ...new Set(
+            [...refundedNow.keys()].flatMap((itemId) => [
+              itemId,
+              given.toOriginal(itemId),
+            ]),
+          ),
+        ],
         moneyRefund: Number(input.amountIdr) > 0,
         now,
         actorUserId: caller.userId,
@@ -1385,9 +1396,13 @@ export async function refundPosOrder(
       // left is cut to it (as the promo payout is capped to what is due);
       // nothing left is refused. Q25 is per item: a refund that names items is
       // also bound by what each named line still holds.
+      // F6a: money that already went back through the provider cuts the same
+      // way when the refund returns a ticket line, so the ticket can still be
+      // taken back for what is left (nothing left: a Rp0 return of the ticket).
+      const ticketReturned = tickets.refundedItemIds.length > 0;
       if (
         !promoApplication &&
-        recoveryGivenIdr > 0 &&
+        (recoveryGivenIdr > 0 || (providerOutIdr > 0 && ticketReturned)) &&
         payout + depositRefundIdr > 0
       ) {
         const askedIdr = payout + depositRefundIdr;
@@ -1412,10 +1427,19 @@ export async function refundPosOrder(
           );
           depositRefundIdr = Math.min(depositRefundIdr, lineRoom);
           payout = Math.min(payout, lineRoom - depositRefundIdr);
+          // The provider money closes the returned ticket line first (CTO
+          // decision, 2 Dec): what the named lines still hold is net of it, so
+          // a mixed bill never pays the food's cash for a ticket whose money
+          // already left.
+          if (ticketReturned && providerOutIdr > 0)
+            payout = Math.min(
+              payout,
+              Math.max(0, lineRoom - providerOutIdr - depositRefundIdr),
+            );
         }
         capCutIdr = askedIdr - payout - depositRefundIdr;
         if (payout <= 0) {
-          if (depositRefundIdr <= 0)
+          if (depositRefundIdr <= 0 && !ticketReturned)
             throw new HttpError(
               422,
               "REFUND_NOTHING_DUE",
@@ -1441,6 +1465,46 @@ export async function refundPosOrder(
           idr(Math.min(paid, refunded + recoveryGivenIdr + providerOutIdr)),
           idr(payout),
         );
+      // F6a: a returned ticket line is paid back in full, and no refund on a
+      // bill with an issued ticket pays more than the lines it names. A
+      // re-priced promo order (`promoRefundedSubtotalIdr`) has its exact amount
+      // due enforced above.
+      if (tickets.hadIssuedTicket && promoRefundedSubtotalIdr === null) {
+        const depositOfRefund = await depositRefundedByPosRefund(
+          tx,
+          context,
+          order.id,
+        );
+        const roomOfLines = (itemIds: readonly string[]) =>
+          lineRoomIdr(
+            order,
+            allItems,
+            refunds.map((row) => ({
+              ...row,
+              amountIdr: row.amountIdr + (depositOfRefund.get(row.id) ?? 0),
+            })),
+            given,
+            itemIds.map((itemId) => ({ itemId })),
+          );
+        // Provider money closes the returned ticket line first.
+        const providerCutIdr = ticketReturned ? providerOutIdr : 0;
+        assertPosTicketRefundAmount({
+          returnIdr: totalReturnIdr,
+          // Money that already went back through the provider (or as a voucher
+          // or recovery refund) is gone: the ticket is then paid back only what
+          // is really left (cash room plus the deposit still to return), so a
+          // ticket whose money already left can still be taken back.
+          ticketRoomIdr: Math.min(
+            Math.max(0, roomOfLines(tickets.refundedItemIds) - providerCutIdr),
+            roomIdr +
+              Math.max(0, Number(order.depositAppliedIdr) - depositRefunded),
+          ),
+          namedRoomIdr: Math.max(
+            0,
+            roomOfLines([...refundedNow.keys()]) - providerCutIdr,
+          ),
+        });
+      }
       const override = await consumeApproval(tx, context, {
         action: "refund",
         purpose: "refund",
