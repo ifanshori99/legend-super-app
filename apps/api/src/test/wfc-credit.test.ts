@@ -696,6 +696,23 @@ describe("giving the credit back", () => {
     ]);
   }, 20_000);
 
+  it("a void after the sweep already expired the rest still gives an expired result", async () => {
+    const { claim, tenderId } = await spend({ creditIdr: 70_000, endSec: 3 });
+    expect(await balance(claim)).toBe(20_000);
+    await new Promise((resolve) => setTimeout(resolve, 3.5 * SECOND));
+    expect(await sweepWfcCredits(scopedContext())).toBeGreaterThanOrEqual(1);
+    expect(await balance(claim)).toBe(0);
+    expect(await restore(tenderId)).toBe("expired");
+    expect(await balance(claim)).toBe(0);
+    expect((await entries(claim)).map((e) => e.type)).toEqual([
+      "grant",
+      "redeem",
+      "expire",
+      "restore",
+      "expire",
+    ]);
+  }, 20_000);
+
   it("a later day restores nothing and leaves a Finance follow-up", async () => {
     const { claim, tenderId } = await spend({ businessDate: "2026-01-01" });
     expect(await restore(tenderId)).toBe("finance");

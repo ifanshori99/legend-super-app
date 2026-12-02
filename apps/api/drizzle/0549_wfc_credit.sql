@@ -22,7 +22,7 @@ CREATE TABLE "wfc_credit_entries" (
 --> statement-breakpoint
 ALTER TABLE public.pos_order_tenders NO FORCE ROW LEVEL SECURITY;--> statement-breakpoint
 ALTER TABLE "pos_order_tenders" DROP CONSTRAINT "pos_order_tenders_method_check";--> statement-breakpoint
-CREATE UNIQUE INDEX "wfc_credit_entries_once_key" ON "wfc_credit_entries" USING btree ("tenant_id","reservation_id","type") WHERE "wfc_credit_entries"."type" IN ('grant', 'expire');--> statement-breakpoint
+CREATE UNIQUE INDEX "wfc_credit_entries_once_key" ON "wfc_credit_entries" USING btree ("tenant_id","reservation_id","type") WHERE "wfc_credit_entries"."type" = 'grant';--> statement-breakpoint
 CREATE UNIQUE INDEX "wfc_credit_entries_source_key" ON "wfc_credit_entries" USING btree ("tenant_id","type","source_id") WHERE "wfc_credit_entries"."source_id" IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "wfc_credit_entries_reservation_idx" ON "wfc_credit_entries" USING btree ("tenant_id","reservation_id","created_at");--> statement-breakpoint
 ALTER TABLE "pos_order_tenders" ADD CONSTRAINT "pos_order_tenders_method_check" CHECK ("pos_order_tenders"."method" IN ('cash', 'qris', 'va', 'ewallet', 'card', 'edc_card', 'edc_qris', 'points', 'wfc_credit'));--> statement-breakpoint

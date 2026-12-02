@@ -57,10 +57,11 @@ export const wfcCreditEntries = pgTable(
         wfcSeatReservations.id,
       ],
     }),
-    // One grant and one expiry per claim.
+    // One grant per claim. Expiry may repeat (a restored credit after the end
+    // expires at once); the guard allows it only for the whole balance, > 0.
     uniqueIndex("wfc_credit_entries_once_key")
       .on(table.tenantId, table.reservationId, table.type)
-      .where(sql`${table.type} IN ('grant', 'expire')`),
+      .where(sql`${table.type} = 'grant'`),
     // One redeem and one restore per tender: a retry or a second void is one row.
     uniqueIndex("wfc_credit_entries_source_key")
       .on(table.tenantId, table.type, table.sourceId)

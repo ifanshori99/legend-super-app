@@ -30467,7 +30467,7 @@
             }
           ],
           "isUnique": true,
-          "where": "\"wfc_credit_entries\".\"type\" IN ('grant', 'expire')",
+          "where": "\"wfc_credit_entries\".\"type\" = 'grant'",
           "concurrently": false,
           "method": "btree",
           "with": {}
