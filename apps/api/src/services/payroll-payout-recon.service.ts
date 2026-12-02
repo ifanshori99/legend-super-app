@@ -621,6 +621,7 @@ async function readResolutions(
   tx: Tx,
   tenantId: TenantId,
   attestations: readonly Attestation[],
+  grantsSince: Date | null,
 ): Promise<Map<string, ResolutionFacts>> {
   const resolutions = new Map<string, ResolutionFacts>();
   const ids = [
@@ -668,6 +669,7 @@ async function readResolutions(
         FROM audit_logs al
        WHERE al.tenant_id = ${tenantId}::uuid
          AND al.event->>'action' = 'payroll.disbursement.manual_resolve_item_withdrawn'
+         AND al.created_at >= ${(grantsSince ?? new Date(0)).toISOString()}::timestamptz
          AND al.event->>'objectId' IN (${inList(ids)})`),
   )) {
     const operationId = text(row.operation_id);
@@ -843,7 +845,12 @@ async function loadWithdrawals(
         AND a.attested_at >= ${grantsSince.toISOString()}::timestamptz`,
   );
   const grants = await readGrants(tx, tenantId, attestations);
-  const resolutions = await readResolutions(tx, tenantId, attestations);
+  const resolutions = await readResolutions(
+    tx,
+    tenantId,
+    attestations,
+    grantsSince,
+  );
   const withdrawFacts = await readWithdrawFacts(
     tx,
     tenantId,
@@ -1167,7 +1174,12 @@ async function loadFacts(
   ];
 
   const grants = await readGrants(tx, tenantId, attestations);
-  const resolutions = await readResolutions(tx, tenantId, attestations);
+  const resolutions = await readResolutions(
+    tx,
+    tenantId,
+    attestations,
+    grantsSince,
+  );
   const withdrawFacts = await readWithdrawFacts(tx, tenantId, [
     ...new Set([
       ...operations
