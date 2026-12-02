@@ -467,13 +467,9 @@ async function owedOf(
 async function rawPosRefund(
   sale: Sale,
   lines: Record<string, unknown>[],
-  /** The refund amount of a DP-only refund (no payment lines). */
-  amountIdr?: number,
 ): Promise<string> {
   const id = randomUUID();
-  const total =
-    amountIdr ??
-    lines.reduce((sum, line) => sum + Number(line.amountIdr), 0);
+  const total = lines.reduce((sum, line) => sum + Number(line.amountIdr), 0);
   await asOwner(
     (client) =>
       client.query(
@@ -766,7 +762,9 @@ describe("legend-4itg8 review: what may cover an owed part", () => {
 describe("legend-4itg8 review: a deposit (DP) part is listed too", () => {
   /** A DP-only POS refund whose request the filer wrote and then failed. */
   async function failedDepositPart(sale: Sale, amountIdr: number) {
-    const posRefundId = await rawPosRefund(sale, [], amountIdr);
+    const posRefundId = await rawPosRefund(sale, [
+      { method: "cash", amountIdr: 5_000, reference: null },
+    ]);
     const refundId = (
       await owner.query<{ id: string }>(
         `INSERT INTO payment_refunds (tenant_id, outlet_id, payment_intent_id, amount_idr, reason, status, requested_by, failure_reason)

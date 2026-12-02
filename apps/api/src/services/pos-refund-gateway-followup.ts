@@ -19,15 +19,18 @@
 //   before the filer existed (an admin handled it by hand).
 // - A gateway line with neither tender nor intent id is the legacy shape and is
 //   not listed; only a line that names its tender but no intent is.
-// - A refund filed by a person after the POS refund covers it up to its own
-//   amount, whatever it was meant for: the list shows less, never more.
-import { and, desc, eq, sql } from "drizzle-orm";
+// - A refund filed by a person (requester not `system:*`) after the POS refund
+//   covers it, whatever it was meant for, but only once per payment: it is
+//   spent on the oldest POS refund first and only on POS refunds created
+//   before it. Recovery, QR, facility and the other system refunds never cover.
+// - A DP release (`pos_deposit_refunds`) is a gateway part like a payment line.
+import { and, desc, eq, or, sql } from "drizzle-orm";
 import { encodeCursor, type ScopedTenantContext } from "@starter/shared/core";
 import * as contract from "@starter/shared/payment/admin";
 import { tenderBucket } from "@starter/shared/pos";
 import type { z } from "zod";
 import { db } from "../db/index.ts";
-import { posOrderRefunds } from "../db/schema/index.ts";
+import { posDepositRefunds, posOrderRefunds } from "../db/schema/index.ts";
 import { withTenant } from "../db/tenant.ts";
 import { authorize } from "./payment-admin.service.ts";
 import { parseFollowupCursor } from "./system-refund-followup.ts";
@@ -76,31 +79,11 @@ async function filedRequest(
   };
 }
 
-/**
- * What a person filed for the intent after the POS refund, still live or paid
- * (the system's own requests are counted through the key, not here).
- */
-async function filedByPeople(
+/** Gateway money of a POS refund: lines per intent, plus its DP release parts. */
+async function wantedOf(
   tx: Tx,
-  tenantId: string,
-  intentId: string,
-  after: Date,
-): Promise<number> {
-  const result = await tx.execute(sql`
-    SELECT coalesce(sum(amount_idr), 0)::text AS covered
-      FROM payment_refunds
-     WHERE tenant_id = ${tenantId}
-       AND payment_intent_id = ${intentId}::uuid
-       AND unallocated_fund_id IS NULL
-       AND status <> 'failed'
-       AND requested_by <> 'system:pos'
-       AND created_at > ${after.toISOString()}::timestamptz
-  `);
-  return Number(result.rows[0]?.covered ?? 0);
-}
-
-/** The owed gateway parts of one POS refund row. */
-async function itemsOf(tx: Tx, row: RefundRow): Promise<Item[]> {
+  row: RefundRow,
+): Promise<{ byIntent: Map<string, number>; withoutIntent: number }> {
   const byIntent = new Map<string, number>();
   let withoutIntent = 0;
   for (const line of row.lines) {
@@ -117,6 +100,136 @@ async function itemsOf(tx: Tx, row: RefundRow): Promise<Item[]> {
       );
     else if (line.tenderId) withoutIntent += line.amountIdr;
   }
+  // legend-4itg8 review: a DP release part is filed through the same request
+  // (key per POS refund + intent) but is not a payment line.
+  const deposits = await tx
+    .select({
+      paymentIntentId: posDepositRefunds.paymentIntentId,
+      amountIdr: posDepositRefunds.amountIdr,
+    })
+    .from(posDepositRefunds)
+    .where(
+      and(
+        eq(posDepositRefunds.tenantId, row.tenantId),
+        eq(posDepositRefunds.posRefundId, row.id),
+      ),
+    );
+  for (const part of deposits)
+    if (Number(part.amountIdr) > 0)
+      byIntent.set(
+        part.paymentIntentId,
+        (byIntent.get(part.paymentIntentId) ?? 0) + Number(part.amountIdr),
+      );
+  return { byIntent, withoutIntent };
+}
+
+/** What the system's own request of (POS refund, intent) leaves owed. */
+async function ownOwed(
+  tx: Tx,
+  row: RefundRow,
+  intentId: string,
+  wanted: number,
+) {
+  const filed = await filedRequest(tx, row.tenantId, row.id, intentId);
+  if (!filed.found) return null;
+  const failed = filed.status === "failed";
+  const live = filed.refundId !== null && !failed ? filed.amountIdr : 0;
+  return {
+    refundId: filed.refundId,
+    failed,
+    filedIdr: Math.min(wanted, live),
+    owedIdr: wanted - Math.min(wanted, live),
+  };
+}
+
+/**
+ * How much of what each POS refund still owes on `intentId` is covered by a
+ * refund a person filed for the intent (a refund whose requester is not a
+ * `system:*` actor: the other system requesters pay other debts). Rules that
+ * limit what is closed (legend-4itg8 review):
+ * - a person's refund covers only POS refunds created before it;
+ * - it is used once per payment: its amount is spent on the oldest POS refund
+ *   first, then the next, never on two at once.
+ * The POS refunds taken into account are those of the same order and those
+ * that released DP from this intent, so one person's refund is never spent
+ * twice among them.
+ */
+async function coveredByPeople(
+  tx: Tx,
+  row: RefundRow,
+  intentId: string,
+  cache: Map<string, Map<string, number>>,
+): Promise<Map<string, number>> {
+  const cached = cache.get(intentId);
+  if (cached) return cached;
+  // Microsecond epoch: a person's refund and the POS refund can be created in
+  // the same millisecond, which a JS Date cannot tell apart.
+  const refunds = await tx
+    .select({
+      refund: posOrderRefunds,
+      micros: sql<string>`(extract(epoch from ${posOrderRefunds.createdAt}) * 1000000)::bigint::text`,
+    })
+    .from(posOrderRefunds)
+    .where(
+      and(
+        eq(posOrderRefunds.tenantId, row.tenantId),
+        or(
+          eq(posOrderRefunds.orderId, row.orderId),
+          sql`${posOrderRefunds.id} IN (
+            SELECT pos_refund_id FROM pos_deposit_refunds
+             WHERE tenant_id = ${row.tenantId}
+               AND payment_intent_id = ${intentId}::uuid)`,
+        ),
+      ),
+    )
+    .orderBy(posOrderRefunds.createdAt, posOrderRefunds.id);
+  const pending: { id: string; createdAt: bigint; owed: number }[] = [];
+  for (const { refund, micros } of refunds) {
+    const wanted = (await wantedOf(tx, refund)).byIntent.get(intentId) ?? 0;
+    if (wanted <= 0) continue;
+    const own = await ownOwed(tx, refund, intentId, wanted);
+    if (own && own.owedIdr > 0)
+      pending.push({
+        id: refund.id,
+        createdAt: BigInt(micros),
+        owed: own.owedIdr,
+      });
+  }
+  const closers = await tx.execute(sql`
+    SELECT amount_idr::text AS amount,
+           (extract(epoch from created_at) * 1000000)::bigint::text AS micros
+      FROM payment_refunds
+     WHERE tenant_id = ${row.tenantId}
+       AND payment_intent_id = ${intentId}::uuid
+       AND unallocated_fund_id IS NULL
+       AND status <> 'failed'
+       AND requested_by NOT LIKE 'system:%'
+     ORDER BY created_at, id
+  `);
+  const covered = new Map<string, number>();
+  for (const closer of closers.rows) {
+    let left = Number(closer.amount);
+    const closedAt = BigInt(String(closer.micros));
+    for (const part of pending) {
+      if (left <= 0) break;
+      if (part.owed <= 0 || part.createdAt >= closedAt) continue;
+      const take = Math.min(left, part.owed);
+      part.owed -= take;
+      left -= take;
+      covered.set(part.id, (covered.get(part.id) ?? 0) + take);
+    }
+  }
+  cache.set(intentId, covered);
+  return covered;
+}
+
+/** The owed gateway parts of one POS refund row. */
+async function itemsOf(
+  tx: Tx,
+  row: RefundRow,
+  cache: Map<string, Map<string, number>>,
+): Promise<Item[]> {
+  const { byIntent, withoutIntent } = await wantedOf(tx, row);
   const base = {
     posRefundId: row.id,
     orderId: row.orderId,
@@ -137,26 +250,20 @@ async function itemsOf(tx: Tx, row: RefundRow): Promise<Item[]> {
       }),
     );
   for (const [intentId, wanted] of byIntent) {
-    const filed = await filedRequest(tx, row.tenantId, row.id, intentId);
-    if (!filed.found) continue;
-    const failed = filed.status === "failed";
-    const live = filed.refundId !== null && !failed ? filed.amountIdr : 0;
-    const covered = await filedByPeople(
-      tx,
-      row.tenantId,
-      intentId,
-      row.createdAt,
-    );
-    const owed = wanted - Math.min(wanted, live + covered);
+    const own = await ownOwed(tx, row, intentId, wanted);
+    if (!own || own.owedIdr <= 0) continue;
+    const covered =
+      (await coveredByPeople(tx, row, intentId, cache)).get(row.id) ?? 0;
+    const owed = own.owedIdr - Math.min(own.owedIdr, covered);
     if (owed <= 0) continue;
     items.push(
       contract.posGatewayRefundFollowupViewSchema.parse({
         ...base,
         paymentIntentId: intentId,
-        refundId: filed.refundId,
-        reason: failed ? "request_failed" : "cap_shortfall",
+        refundId: own.refundId,
+        reason: own.failed ? "request_failed" : "cap_shortfall",
         wantedIdr: wanted,
-        filedIdr: Math.min(wanted, live),
+        filedIdr: own.filedIdr,
         owedIdr: owed,
       }),
     );
@@ -195,6 +302,7 @@ export async function listPosGatewayRefundFollowups(
     );
     const batch = Math.max(query.limit + 1, 50);
     const data: Item[] = [];
+    const cache = new Map<string, Map<string, number>>();
     let scanned = 0;
     let last: RefundRow | null = null;
     let more = false;
@@ -212,9 +320,13 @@ export async function listPosGatewayRefundFollowups(
             after
               ? sql`(${posOrderRefunds.refundedAt}, ${posOrderRefunds.id}) < (${after[0]}::timestamptz, ${after[1]}::uuid)`
               : undefined,
-            sql`EXISTS (
+            sql`(EXISTS (
               SELECT 1 FROM jsonb_array_elements(${posOrderRefunds.lines}) line
-               WHERE line->>'method' IN (${methods}))`,
+               WHERE line->>'method' IN (${methods}))
+              OR EXISTS (
+                SELECT 1 FROM pos_deposit_refunds deposit
+                 WHERE deposit.tenant_id = ${posOrderRefunds.tenantId}
+                   AND deposit.pos_refund_id = ${posOrderRefunds.id}))`,
           ),
         )
         .orderBy(desc(posOrderRefunds.refundedAt), desc(posOrderRefunds.id))
@@ -222,7 +334,7 @@ export async function listPosGatewayRefundFollowups(
       for (const [index, row] of rows.entries()) {
         scanned += 1;
         last = row;
-        data.push(...(await itemsOf(tx, row)));
+        data.push(...(await itemsOf(tx, row, cache)));
         if (data.length >= query.limit) {
           more = index < rows.length - 1 || rows.length === take;
           break;
