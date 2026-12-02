@@ -27,6 +27,7 @@ import {
   tenantIdSchema,
   ulidToUuid,
   userIdSchema,
+  uuidToUlid,
 } from "@starter/shared/core";
 import {
   establishScopedTenantContext,
@@ -44,7 +45,10 @@ import { createApp } from "../app.ts";
 import { db } from "../db/index.ts";
 import { wfcSeatReservations } from "../db/schema/wfc-seat.ts";
 import { withTenant } from "../db/tenant.ts";
-import { setDeviceOutletResolver } from "../services/device-pin.service.ts";
+import {
+  setDeviceOutletResolver,
+  setStaffPin,
+} from "../services/device-pin.service.ts";
 import { DEVICE_TOKEN_HEADER } from "@starter/shared/platform";
 import { signDeviceToken } from "../lib/device-token.ts";
 import { orderGivenOf } from "../services/order-given.ts";
@@ -54,6 +58,7 @@ import {
   setPosReceiptPort,
   type PosReceiptPort,
 } from "../services/pos-order-ports.ts";
+import { createPosOverride } from "../services/staff-override.service.ts";
 import { openPosShift } from "../services/pos-shift.service.ts";
 import {
   expireDueWfcCredits,
@@ -96,6 +101,7 @@ const CASHIER_PERMISSIONS = [
   "pos.payment.accept",
   "pos.discount.apply",
   "pos.refund.request",
+  "pos.void.request",
   "shift.cash.operate",
 ];
 const SECOND = 1000;
@@ -849,6 +855,104 @@ describe("credit after the bill changes", () => {
   });
 });
 
+describe("a void by route after credit", () => {
+  it("refuses to void the food that the credit paid for (409)", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, { creditIdr: 20_000 });
+    const order = await newOrder(member, [
+      [world.kopi, 1],
+      [world.merch, 1],
+    ]);
+    expect((await credit(order)).status).toBe(201);
+    // A supervisor with a PIN approves the line void.
+    const roleId = randomUUID();
+    await owner.query(
+      `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, mfa_required, allowed_scope_types)
+       VALUES ($1, $2, 'Supervisor Kredit', false, NULL, $3, false, '["tenant"]')`,
+      [
+        roleId,
+        world.tenant.tenantId,
+        JSON.stringify(["order.view", "pos.void.approve"]),
+      ],
+    );
+    const boss = agent(app);
+    await signUp(boss, "Supervisor Kredit WFC");
+    const bossId = (await boss.get("/api/auth/get-session")).body.user
+      .id as string;
+    await owner.query(
+      `INSERT INTO role_assignments
+         (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+       VALUES ($1, $2, $3, 'tenant', NULL, now() - interval '1 minute', $2)`,
+      [world.tenant.tenantId, bossId, roleId],
+    );
+    await setStaffPin(
+      establishTenantContext({
+        tenantId: tenantIdSchema.parse(world.tenant.tenantId),
+        brandId: null,
+        source: "session",
+      }),
+      bossId,
+      { outletId: world.tenant.outletId, userId: bossId },
+      { pin: "582914" },
+    );
+    const [row] = (
+      await asTenant(world.tenant.tenantId, (pg) =>
+        pg.query<{ id: string }>(
+          "SELECT id FROM order_items WHERE tenant_id = $1 AND order_id = $2 AND menu_item_id = $3",
+          [world.tenant.tenantId, ulidToUuid(order.id), world.kopi],
+        ),
+      )
+    ).rows;
+    const line = { id: uuidToUlid(row!.id) };
+    const { override } = await createPosOverride(
+      establishTenantContext({
+        tenantId: tenantIdSchema.parse(world.tenant.tenantId),
+        brandId: null,
+        source: "session",
+      }),
+      userIdSchema.parse(world.cashierId),
+      {
+        outletId: world.tenant.outletId,
+        action: "void",
+        valueIdr: 1_000_000,
+        reason: "Pelanggan salah pesan",
+        objectType: "order_item",
+        objectId: line!.id,
+        approval: {
+          method: "supervisor_pin",
+          approverUserId: userIdSchema.parse(bossId),
+          pin: "582914",
+        },
+      } as Parameters<typeof createPosOverride>[2],
+      { idempotencyKey: randomUUID() },
+    );
+    const voided = await world.client
+      .post(
+        `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/items/${line!.id}/void`,
+      )
+      .set(world.headers)
+      .set(originHeader)
+      .send({
+        idempotencyKey: randomUUID(),
+        reason: "wrong_order",
+        reasonNote: "Salah pesan item",
+        approvedBy: bossId,
+        overrideId: override.id,
+      });
+    expect(voided.status, JSON.stringify(voided.body)).toBe(409);
+    expect(errorCodeOf(voided.body)).toBe("WFC_CREDIT_OVER_FNB");
+    // Nothing changed: the line is live and the credit stays spent.
+    expect(await balance(claim)).toBe(0);
+    const live = await asTenant(world.tenant.tenantId, (pg) =>
+      pg.query(
+        "SELECT 1 FROM order_items WHERE id = $1 AND status <> 'voided'",
+        [row!.id],
+      ),
+    );
+    expect(live.rows).toHaveLength(1);
+  });
+});
+
 /** A completed POS sale paid with credit (20 000) and the rest in cash. */
 async function creditAndCashSale() {
   const member = await seedMember(world.tenant.tenantId);
@@ -948,13 +1052,25 @@ describe("credit is not money the guest paid", () => {
   it("limits a manual refund to the cash part", async () => {
     const { order } = await creditAndCashSale();
     const cash = await cashPaid(order);
-    const amount = await withTenant(db, scopedContext(), (tx) =>
+    expect(cash).toBe(35_000);
+    // The whole coffee line (50 000 + tax = 55 000) is more than the guest paid
+    // in cash: refused, so the credit never turns into money.
+    await expect(
+      withTenant(db, scopedContext(), (tx) =>
+        manualRefundAmountIdr(tx, scopedContext(), order.id, {
+          lineTotalIdr: 50_000,
+          voided: false,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 422, code: "VALIDATION_ERROR" });
+    // A part within the cash is paid as priced.
+    const part = await withTenant(db, scopedContext(), (tx) =>
       manualRefundAmountIdr(tx, scopedContext(), order.id, {
-        lineTotalIdr: 50_000,
+        lineTotalIdr: 20_000,
         voided: false,
-      }).catch(() => 0),
+      }),
     );
-    expect(amount).toBeLessThanOrEqual(cash);
+    expect(part).toBe(22_000);
   });
 });
 
