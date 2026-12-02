@@ -1703,6 +1703,126 @@ describe("F19 order.paid cutover guard for gateway tenders with an intent", () =
     expect(await balanceOf(world, "customer_deposit")).toBe(0);
   });
 
+  // legend-v9bfj: a payout (payment.refunded) waits on the same dead letter.
+  it("AJ-V9BFJ-01 a payout behind a receipt dead-lettered past the bound parks non-retryable AUTO_JOURNAL_RECEIPT_DEAD_LETTERED, books nothing and the sweep leaves it", async () => {
+    const tenant = await makeTenant();
+    const world = await makeWorld(tenant);
+    const intentId = await seedIntent(world, { amountIdr: 200_000 });
+    const outboxId = await seedUndeliveredReceipt(world, intentId, 200_000);
+    await deadLetterReceipt(world, outboxId, 30);
+    const refundId = await seedRefund(world, intentId, 200_000);
+
+    expect(
+      await deliver(
+        tenant,
+        paymentRefunded(world, refundId, intentId, 200_000),
+      ),
+    ).toEqual({
+      status: "parked",
+      code: "AUTO_JOURNAL_RECEIPT_DEAD_LETTERED",
+      retryable: false,
+    });
+    expect(
+      await parkedByCode(
+        tenant,
+        "AUTO_JOURNAL_RECEIPT_DEAD_LETTERED",
+        world.outletId,
+      ),
+    ).toMatchObject([{ retryable: false, event_name: "payment.refunded" }]);
+    expect(await sweepAfter(tenant, 1)).toEqual({
+      posted: 0,
+      stillParked: 0,
+      failed: 0,
+    });
+    // Nothing is paid out of customer_deposit without a credit behind it.
+    expect(await journalCount(world)).toBe(0);
+    expect(await balanceOf(world, "customer_deposit")).toBe(0);
+  });
+
+  it("AJ-V9BFJ-02 a payout behind a receipt dead-lettered only recently still parks RECEIPT_PENDING (retryable)", async () => {
+    const tenant = await makeTenant();
+    const world = await makeWorld(tenant);
+    const intentId = await seedIntent(world, { amountIdr: 200_000 });
+    const outboxId = await seedUndeliveredReceipt(world, intentId, 200_000);
+    await deadLetterReceipt(world, outboxId, 0);
+    const refundId = await seedRefund(world, intentId, 200_000);
+
+    expect(
+      await deliver(
+        tenant,
+        paymentRefunded(world, refundId, intentId, 200_000),
+      ),
+    ).toEqual({
+      status: "parked",
+      code: "AUTO_JOURNAL_RECEIPT_PENDING",
+      retryable: true,
+    });
+  });
+
+  it("AJ-V9BFJ-03 once the dead-lettered receipt is replayed and booked, the parked payout is released and pays out once", async () => {
+    const tenant = await makeTenant();
+    const world = await makeWorld(tenant);
+    const intentId = await seedIntent(world, { amountIdr: 200_000 });
+    const outboxId = await seedUndeliveredReceipt(world, intentId, 200_000);
+    await deadLetterReceipt(world, outboxId, 30);
+    const refundId = await seedRefund(world, intentId, 200_000);
+    expect(
+      await deliver(
+        tenant,
+        paymentRefunded(world, refundId, intentId, 200_000),
+      ),
+    ).toMatchObject({ code: "AUTO_JOURNAL_RECEIPT_DEAD_LETTERED" });
+
+    await markDelivered(world, outboxId);
+    await post(world, paymentPaid(world, intentId, 200_000));
+
+    expect(await sweep(tenant)).toEqual({
+      posted: 1,
+      stillParked: 0,
+      failed: 0,
+    });
+    expect(await balanceOf(world, "customer_deposit")).toBe(0);
+    expect(await balanceOf(world, "gateway_clearing")).toBe(0);
+    expect(await journalCount(world)).toBe(2);
+  });
+
+  it("AJ-V9BFJ-04 a fund payout behind a fund receipt dead-lettered past the bound parks DEAD_LETTERED; replaying and booking the fund receipt releases it", async () => {
+    const tenant = await makeTenant();
+    const world = await makeWorld(tenant);
+    const intentId = await seedIntent(world, {
+      amountIdr: 80_000,
+      status: "expired",
+    });
+    const fundId = await seedFund(world, intentId, 25_000);
+    const fundEvent = fundsUnallocated(world, fundId, intentId, 25_000);
+    const outboxId = await seedOutboxEvent(world, fundEvent, fundId);
+    await deadLetterReceipt(world, outboxId, 30);
+    const payoutId = await seedRefund(world, intentId, 25_000, fundId);
+
+    expect(
+      await deliver(
+        tenant,
+        paymentRefunded(world, payoutId, intentId, 25_000, fundId),
+      ),
+    ).toEqual({
+      status: "parked",
+      code: "AUTO_JOURNAL_RECEIPT_DEAD_LETTERED",
+      retryable: false,
+    });
+    expect(await journalCount(world)).toBe(0);
+
+    await markDelivered(world, outboxId);
+    await post(world, fundEvent);
+    expect(await sweep(tenant)).toEqual({
+      posted: 1,
+      stillParked: 0,
+      failed: 0,
+    });
+    expect(await balanceOf(world, "customer_deposit")).toBe(0);
+    // The fund receipt and the payout: booked once each.
+    expect(await journalCount(world)).toBe(2);
+  });
+
   it("AJ-CUTOVER-05 a receipt parked non-retryable does not hold the sale", async () => {
     const world = await makeWorld();
     const orderUlid = createUlid();
