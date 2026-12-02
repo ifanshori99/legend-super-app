@@ -5,6 +5,7 @@ import {
   assertOutletInScope,
   idr,
   type OutletId,
+  userIdSchema,
   type ScopedTenantContext,
   uuidToUlid,
 } from "@starter/shared/core";
@@ -16,6 +17,8 @@ import {
   tableSessions,
   paymentIntents,
   reservations,
+  orders,
+  posOrders,
 } from "../db/schema/index.ts";
 import { db } from "../db/index.ts";
 import { withTenant } from "../db/tenant.ts";
@@ -41,6 +44,14 @@ import { lockSessionDeposit } from "./qr-order-ports.ts";
 import { refundableBalance } from "./payment-admin.service.ts";
 import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-foreign-sql.ts";
 import { assertNoActiveQrisHold } from "./pos-qris-hold.ts";
+import {
+  assertNoOpenEdcRequest,
+  appendOrderEvent,
+  assertNoPendingGatewayTender,
+  capturedIdr as capturedTendersIdr,
+  posDepositFor,
+  tendersOf,
+} from "./pos-order-support.ts";
 import {
   backingStateOf,
   postedIntentReceiptCreditOf,
@@ -476,6 +487,34 @@ export async function applyReservationCustomerCredit(
       ORDER BY order_id FOR UPDATE`);
     for (const row of billOrders.rows)
       await assertNoActiveQrisHold(tx, context, uuidToUlid(String(row.id)));
+    // legend-ei9ot: the credit also lowers each submitted POS bill below, so
+    // any other money request still waiting on the old amount (a QR tender
+    // without a hold row, an open EDC sale) refuses the apply, same as a
+    // discount or void would. Taken here, before the advisory locks, like the
+    // POS mutators take it (EDC lock before the deposit lock).
+    const repriceable = await tx
+      .select({ order: orders })
+      .from(orders)
+      .innerJoin(
+        posOrders,
+        and(
+          eq(posOrders.tenantId, orders.tenantId),
+          eq(posOrders.orderId, orders.id),
+        ),
+      )
+      .where(
+        and(
+          eq(orders.tenantId, tenantId),
+          eq(orders.tableSessionId, session.id),
+          inArray(orders.status, ["awaiting_payment", "sent"]),
+          sql`${orders.paymentLinkId} IS NULL`,
+        ),
+      )
+      .orderBy(orders.id);
+    for (const { order } of repriceable) {
+      assertNoPendingGatewayTender(await tendersOf(tx, context, order.id));
+      await assertNoOpenEdcRequest(tx, context, order);
+    }
     // Every apply for this customer is serialized before source rows are read.
     // Refunds use exclusive intent locks; shared locks must precede ledger
     // row locks, and never be followed by an intent row lock.
@@ -687,6 +726,48 @@ export async function applyReservationCustomerCredit(
       });
     }
     if (left !== 0 || !sourceReservationId) throw unavailable();
+    // legend-ei9ot: show the credit on the submitted bill now (the QR asks
+    // total - deposit), under the session deposit lock taken above. Raise
+    // only, never above what the bill still owes after captured tenders, so
+    // the guest cannot pay twice and the outlet never receives less than the
+    // total. The credit is the session's own pool, so the sum of deposits is
+    // bounded by `posDepositFor`.
+    for (const { order } of repriceable) {
+      const captured = capturedTendersIdr(
+        await tendersOf(tx, context, order.id),
+      );
+      const wanted = await posDepositFor(tx, context, order, order.totalIdr);
+      const deposit = Math.max(
+        order.depositAppliedIdr,
+        Math.min(wanted, Math.max(0, order.totalIdr - captured)),
+      );
+      if (deposit === order.depositAppliedIdr) continue;
+      await tx
+        .update(orders)
+        .set({ depositAppliedIdr: idr(deposit), updatedAt: now })
+        .where(and(eq(orders.tenantId, tenantId), eq(orders.id, order.id)));
+      await tx
+        .update(posOrders)
+        .set({ version: sql`${posOrders.version}+1`, updatedAt: now })
+        .where(
+          and(
+            eq(posOrders.tenantId, tenantId),
+            eq(posOrders.orderId, order.id),
+          ),
+        );
+      await appendOrderEvent(tx, context, {
+        order,
+        type: "order.deposit_applied",
+        payload: {
+          fromDepositIdr: order.depositAppliedIdr,
+          depositAppliedIdr: deposit,
+          source: "reservation_customer_credit",
+          totalIdr: order.totalIdr,
+        },
+        caller: { userId: userIdSchema.parse(actorUserId), deviceId: null },
+        now,
+      });
+    }
     const response = { amountIdr: input.amountIdr, tableSessionId: session.id };
     await storeIdempotencyResult(
       tx,
