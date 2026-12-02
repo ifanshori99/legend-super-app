@@ -818,4 +818,47 @@ describe("legend-77vru holds the system closes by itself replay the held refund"
     ).toBe(1);
     expect(await issueRefunds(made.issueId)).toHaveLength(0);
   });
+
+  it("HC-13 the replay and its audit row both fail: the provider fact is recorded and the hold closed all the same", async () => {
+    const made = await paidRoti();
+    const paymentRef = await evidenceRefOf(made.intentId);
+    const refundId = `PRF-${randomBytes(4).toString("hex")}`;
+    const holdId = await insertHold({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      reason:
+        "Refund penyedia dibukukan dengan menghitung refund kami yang belum final (REFUND_LIVE_OWN)",
+      webhookEventId: liveOwnKey(made.intentId, paymentRef, refundId),
+      providerRefundId: refundId,
+      paymentRef,
+    });
+    await deliver(made.event);
+    const name = `t77vrua_${w.tenant.tenantId.replaceAll("-", "").slice(0, 12)}`;
+    await owner.query(
+      `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'forced audit failure'; END $$`,
+    );
+    await owner.query(
+      `CREATE TRIGGER ${name} BEFORE INSERT ON audit_logs
+         FOR EACH ROW WHEN (NEW.tenant_id = '${w.tenant.tenantId}'
+           AND NEW.event->>'action' = 'order_issue.held_replay_failed')
+         EXECUTE FUNCTION ${name}()`,
+    );
+    let outcome;
+    try {
+      outcome = await replayThrows(() =>
+        recordProviderFact(made.intentId, refundId, paymentRef, BIG_HOLD),
+      );
+    } finally {
+      await owner.query(`DROP TRIGGER ${name} ON audit_logs`);
+      await owner.query(`DROP FUNCTION ${name}()`);
+    }
+
+    expect(outcome.status).toBe("recorded");
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
+    expect(
+      await auditCount(made.issueId, "order_issue.held_replay_failed"),
+    ).toBe(0);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+  });
 });

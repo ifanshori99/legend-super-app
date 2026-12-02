@@ -1583,12 +1583,16 @@ export async function replayHeldRecoveryRefunds(
         "held ORD-09 refund replay failed",
       );
       try {
-        await auditReplayFailed(tx, context, {
-          issueId: String(row.id),
-          outletId: String(row.outlet_id),
-          holdId,
-          now,
-        });
+        // Its own savepoint: a failed audit insert aborts only itself, never
+        // the fact or the hold of the close.
+        await tx.transaction((savepoint) =>
+          auditReplayFailed(savepoint as unknown as Tx, context, {
+            issueId: String(row.id),
+            outletId: String(row.outlet_id),
+            holdId,
+            now,
+          }),
+        );
       } catch (auditError) {
         logger.error(
           {
