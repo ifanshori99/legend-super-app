@@ -397,6 +397,9 @@ const MIGRATION_DATA_STATEMENTS: Record<string, string> = {
     "relabels to invalid_report the refund_recon_holds conflict rows whose id carries the made-up invalid: or invalid-h: prefix (restrictive, no amount touched); only the kind column changes, never inserts or deletes rows, FORCE RLS lifted for that one statement and restored",
   "0427_payout_batch_disputes.sql":
     "creates the append-only payroll_payout_batch_disputes and payroll_payout_batch_unfreezes tables, adds the disown and unfreeze grant kinds, and function bodies only: app.payout_approval_disown and app.payout_batch_unfreeze (payout role) insert a dispute or the unfreeze rows of a batch when called, app.payout_grant_issue (grantor login) inserts a grant; the migration itself writes no row and changes no amount (a dispute only freezes a batch, nobody is paid more)",
+  // legend-0uroq
+  "0550_payout_0uroq_withdrawn_approve.sql":
+    "function bodies only, no row edited by the migration: adds app.payout_proposal_withdrawn (reads audit_logs) and replaces app.payout_resolve_approve (payout role) with the 0461 body plus one PAYOUT-71 refusal when the item's proposal was withdrawn; the function updates items when called, the migration itself writes no row and changes no amount (it only refuses more approvals, nobody is paid more)",
 };
 
 // Entrypoints that open a database pool but import no data.
