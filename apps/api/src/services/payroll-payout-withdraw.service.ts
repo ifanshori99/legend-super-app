@@ -20,10 +20,17 @@
 //   and any other approver. Withdrawing only lowers what can be paid out.
 // - The batch requester is refused (403 PAYOUT_REQUESTER_CANNOT_WITHDRAW).
 //
+// - Each withdrawn item leaves its own audit row naming the propose operation
+//   that was taken back (legend-5p09a). The columns above go back to NULL, so
+//   without that trace the nightly recon could not tell a withdrawn proposal
+//   brought back by a direct write on the item from a standing one. The audit
+//   log is append-only; recon flags an item whose standing proposal was
+//   withdrawn and that holds a proposal again with no new propose step.
+//
 // Trusted in-transaction writer: the caller wraps `withTenant`. Lock order:
 // the run row, then the batch row (`loadBatchRunFirst`), then the items.
 
-import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { TenantId } from "@starter/shared/core";
 import { payrollDisbursementItems } from "../db/schema/payroll-payout.ts";
 import type { Tx } from "./hris-access.ts";
@@ -144,6 +151,40 @@ export async function withdrawResolutionProposal(
       "PAYOUT_PROPOSAL_NOT_WITHDRAWABLE",
       "Ada item yang tidak punya usulan penyelesaian langkah pertama, atau penyelesaiannya sudah selesai.",
     );
+
+  // The propose step each item stood on: the newest by txid (the clock can
+  // step back, see the recon), the same pick the recon makes.
+  const standing = new Map<string, string>();
+  const found = await tx.execute(sql`
+    SELECT DISTINCT ON (x) x::text AS item_id, a.operation_id::text AS operation_id
+      FROM payroll_payout_attestations a
+     CROSS JOIN unnest(a.item_ids) AS x
+     WHERE a.tenant_id = ${tenantId}::uuid
+       AND a.kind = 'resolve' AND a.step = 'propose'
+       AND a.batch_id = ${batch.id}::uuid
+       AND x IN (${sql.join(
+         itemIds.map((id) => sql`${id}::uuid`),
+         sql`, `,
+       )})
+     ORDER BY x, a.txid DESC, a.attested_at DESC, a.operation_id DESC`);
+  for (const row of (
+    found as unknown as {
+      rows: { item_id: string; operation_id: string }[];
+    }
+  ).rows)
+    standing.set(row.item_id, row.operation_id);
+  for (const row of rows)
+    await recordPayoutAudit(tx, actor, {
+      action: "payroll.disbursement.manual_resolve_item_withdrawn",
+      objectType: "payroll_disbursement_item",
+      objectId: row.id,
+      before: { status: row.status },
+      after: {
+        status: row.status,
+        by: row.resolvedBy,
+        operationId: standing.get(row.id) ?? null,
+      },
+    });
 
   const proposers = new Set(rows.map((row) => row.resolvedBy));
   // The columns are NULL after the update, so the audit keeps what was taken

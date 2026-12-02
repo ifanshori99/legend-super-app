@@ -411,6 +411,12 @@ type ResolutionFacts = {
   resolvedBy: string | null;
   resolvedBy2: string | null;
   lastProposeOperationId: string | null;
+  /**
+   * Propose operations of this item taken back by a withdrawal (its own audit
+   * row, legend-5p09a). The standing proposal is among them while the item
+   * holds a proposal again: nobody proposed it anew.
+   */
+  withdrawnOperationIds: Set<string>;
   /** Every propose / approve attestation of the item, whenever it was made. */
   steps: {
     step: string;
@@ -637,6 +643,7 @@ async function readResolutions(
       resolvedBy: text(row.resolved_by),
       resolvedBy2: text(row.resolved_by_2),
       lastProposeOperationId: null,
+      withdrawnOperationIds: new Set(),
       steps: [],
     });
   for (const row of rowsOf(
@@ -654,6 +661,19 @@ async function readResolutions(
       sessionId: String(row.session_id),
       operationId: String(row.operation_id),
     });
+  for (const row of rowsOf(
+    await tx.execute(sql`
+      SELECT al.event->>'objectId' AS item_id,
+             al.event #>> '{maskedChanges,after,operationId}' AS operation_id
+        FROM audit_logs al
+       WHERE al.tenant_id = ${tenantId}::uuid
+         AND al.event->>'action' = 'payroll.disbursement.manual_resolve_item_withdrawn'
+         AND al.event->>'objectId' IN (${inList(ids)})`),
+  )) {
+    const operationId = text(row.operation_id);
+    if (operationId !== null)
+      resolutions.get(String(row.item_id))?.withdrawnOperationIds.add(operationId);
+  }
   // The standing proposal is the newest one by txid (payroll_payout_attestations
   // .txid is txid_current() at the write, 0503), not by attested_at: that is
   // clock_timestamp(), and a DB clock step (the dev VM is stepped back about
@@ -718,7 +738,7 @@ async function readLostResolutions(
                 AND gr.detail = i.resolution_outcome
                 AND g.logged_at >= ${since}::timestamptz
                 AND g.logged_at <= i.updated_at
-              ORDER BY g.logged_at DESC, g.id DESC
+              ORDER BY g.txid DESC, g.logged_at DESC, g.id DESC
               LIMIT 1),
             (SELECT g.operation_id
                FROM payroll_payout_approval_log g
@@ -726,7 +746,7 @@ async function readLostResolutions(
                 AND g.batch_id = i.batch_id
                 AND g.kind = 'resolve'
                 AND g.logged_at >= ${since}::timestamptz
-              ORDER BY (g.step = 'propose') DESC, g.logged_at ASC, g.id ASC
+              ORDER BY (g.step = 'propose') DESC, g.txid ASC, g.logged_at ASC, g.id ASC
               LIMIT 1)) AS operation_id) l
        WHERE i.tenant_id = ${tenantId}::uuid
          AND l.operation_id IS NOT NULL
@@ -1978,11 +1998,34 @@ function evaluateResolutions(
         a.attestedAt !== null &&
         a.attestedAt >= grantsSince,
     )
+    // By txid, like the standing proposal (a clock that stepped back must not
+    // change which operation a flag is named under); the time only breaks ties.
     .sort(
       (x, y) =>
+        (x.txid ?? 0) - (y.txid ?? 0) ||
         (x.attestedAt ?? 0) - (y.attestedAt ?? 0) ||
         x.operationId.localeCompare(y.operationId),
     );
+  // A withdrawn proposal brought back by a direct write on the item: the item
+  // holds a proposal again but its standing propose step is one the withdrawal
+  // took back, so nobody proposed it anew (legend-5p09a). Flagged before the
+  // second step is made, whatever the item status.
+  for (const [itemId, item] of resolutions) {
+    const standing = item.lastProposeOperationId;
+    if (
+      standing === null ||
+      !item.withdrawnOperationIds.has(standing) ||
+      (item.resolvedBy === null && item.outcome === null)
+    )
+      continue;
+    done.add(itemId);
+    flags.push({
+      kind: "resolve",
+      operationId: standing,
+      itemId,
+      reason: "attestation_count",
+    });
+  }
   for (const a of ordered)
     for (const itemId of a.itemIds) {
       const item = resolutions.get(itemId);
