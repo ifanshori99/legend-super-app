@@ -8,7 +8,8 @@
 //   open proposal per outlet; the date is today or later and never before a
 //   version already written; `wfc_seats` is at least the highest quota cell.
 // - Apply: only after the whole chain is approved by someone else who also
-//   holds `wfc.policy.manage` on the outlet. Runs from the approval.resolved
+//   holds `wfc.policy.manage` on the outlet, crossed GM/Owner (see
+//   `crossApproved`). Runs from the approval.resolved
 //   consumer or the apply route, idempotent (the version id is the key). An
 //   approval the proposer decided, a payload that does not parse, a quota
 //   that grew past the approved seats, a date already past or before a version
@@ -72,6 +73,7 @@ import {
   facilityProducts,
 } from "../db/schema/facility.ts";
 import { floorZones } from "../db/schema/floor.ts";
+import { roles } from "../db/schema/platform-access.ts";
 import { approvalRequests } from "../db/schema/platform-approval.ts";
 import { serviceChargeRules } from "../db/schema/tax.ts";
 import { wfcBusinessSettings } from "../db/schema/wfc-settings.ts";
@@ -84,6 +86,10 @@ import {
   notFound,
   type Tx,
 } from "./facility-shared.ts";
+import {
+  loadTenantAccessInTransaction,
+  resolveAccessSnapshot,
+} from "./permission-resolver.ts";
 import {
   openApprovalRequest,
   resolveApprovalChainOutcome,
@@ -100,6 +106,12 @@ export const WFC_SETTINGS_OBJECT_TYPE = "wfc_business_settings";
 const WFC_APPROVAL_ACTION = "price_change" as const;
 const POLICY_PERMISSION = "wfc.policy.manage" as const;
 
+// Founder default no. 4 (brief 1270, review K W2 no. 6): the two people are a
+// General Manager and an Owner, crossed. Who proposes as GM is approved by an
+// Owner and the other way round; whoever approves holds one of the two.
+const CROSS_SIDES = ["owner", "general_manager"] as const;
+type CrossSide = (typeof CROSS_SIDES)[number];
+
 type ProductRow = typeof facilityProducts.$inferSelect;
 type RequestRow = typeof approvalRequests.$inferSelect;
 
@@ -111,6 +123,90 @@ function parseInput<Schema extends z.ZodType>(
   if (!result.success)
     throw new HttpError(400, "VALIDATION_FAILED", "Input tidak valid.");
   return result.data;
+}
+
+/**
+ * Which of Owner / General Manager the user holds on the outlet: an assignment
+ * of that template whose scope reaches the outlet, active now, or active at
+ * `asOf` when given (a recorded decision is judged at its own instant).
+ */
+async function crossSidesOf(
+  tx: Tx,
+  context: ScopedTenantContext,
+  userId: string,
+  outletId: string,
+  now: Date,
+  asOf?: Date,
+): Promise<ReadonlySet<CrossSide>> {
+  const data = await loadTenantAccessInTransaction(tx, context, userId, {
+    approver: true,
+    ...(asOf ? { includeInactive: true } : {}),
+  });
+  const snapshot = resolveAccessSnapshot({
+    tenant: context.tenant,
+    userId,
+    ...data,
+    mfaVerified: false,
+    now: asOf ?? now,
+  });
+  return new Set(
+    CROSS_SIDES.filter((side) =>
+      snapshot.allowsVia(side, "approval.request.decide", {
+        type: "outlet",
+        id: outletId,
+      }),
+    ),
+  );
+}
+
+/** The sides a proposal recorded for its proposer; null when absent or bad. */
+function recordedProposerSides(
+  payload: unknown,
+): ReadonlySet<CrossSide> | null {
+  const raw =
+    typeof payload === "object" && payload !== null
+      ? (payload as Record<string, unknown>).proposerSides
+      : undefined;
+  if (
+    !Array.isArray(raw) ||
+    !raw.every((side) => CROSS_SIDES.includes(side as CrossSide))
+  )
+    return null;
+  return new Set(raw as CrossSide[]);
+}
+
+/** The tenant's Owner and General Manager template roles. */
+async function crossRoleIds(
+  tx: Tx,
+  context: ScopedTenantContext,
+): Promise<string[]> {
+  const rows = await tx
+    .select({ id: roles.id })
+    .from(roles)
+    .where(
+      and(
+        eq(roles.tenantId, context.tenant.tenantId),
+        eq(roles.isTemplate, true),
+        inArray(roles.templateKey, [...CROSS_SIDES]),
+      ),
+    );
+  return rows.map((row) => row.id);
+}
+
+/**
+ * The crossed rule. The approver must hold Owner or General Manager. A
+ * proposer who holds exactly one of the two needs an approver of the other;
+ * a proposer holding both or neither accepts either (the two people already
+ * differ). Anything unknown fails closed.
+ */
+function crossApproved(
+  proposer: ReadonlySet<CrossSide>,
+  approver: ReadonlySet<CrossSide>,
+): boolean {
+  if (approver.size === 0) return false;
+  if (proposer.size !== 1) return true;
+  const [held] = [...proposer];
+  return approver.has(held === "owner" ? "general_manager" : "owner");
 }
 
 const priceBelowFloor = (floorIdr: number) =>
@@ -599,6 +695,10 @@ export async function proposeWfcSettings(
         ) + 1,
       ...numbers,
     };
+    // The proposer's side is fixed now: a role that ends later changes nothing.
+    const proposerSides = [
+      ...(await crossSidesOf(tx, context, actor, outletId, now)),
+    ];
     const opened = await openApprovalRequest(tx, context, {
       sourceModule: WFC_APPROVAL_SOURCE_MODULE,
       actionType: WFC_APPROVAL_ACTION,
@@ -609,8 +709,11 @@ export async function proposeWfcSettings(
       requestedBy: actor,
       source: "user",
       requestReason: reason,
-      payload,
+      payload: { ...payload, proposerSides },
       alwaysRequire: true,
+      // The crossed rule needs both: whoever the matrix names, an Owner and
+      // a General Manager can decide a WFC proposal (the matrix is untouched).
+      extraApproverRoleIds: await crossRoleIds(tx, context),
       now,
     });
     // Fail closed: a version is never written without a second person.
@@ -692,7 +795,9 @@ export async function listWfcSettings(
  * Writes the version of an approved chain, inside the caller's transaction.
  * Returns the version (also when written before), or null when nothing may be
  * written: not ours, not approved, decided by the proposer or by someone
- * without `wfc.policy.manage`, a payload that does not parse, a quota cell
+ * without `wfc.policy.manage`, an approver not crossed with the proposer
+ * (GM proposes, Owner approves, and the other way round; review K W2 no. 6),
+ * a payload that does not parse, a quota cell
  * that grew past the approved seats, or a date before today or before a
  * version already written (review K W1b no. 3).
  */
@@ -778,6 +883,22 @@ export async function applyApprovedWfcSettings(
     if (error instanceof HttpError && error.status === 403) return null;
     throw error;
   }
+  // Crossed rule (S15), fail closed: the proposer's recorded side, and an
+  // approver who held a side when deciding and still holds one now.
+  const proposerSides = recordedProposerSides(head.payload);
+  if (
+    proposerSides === null ||
+    last.decidedAt === null ||
+    !crossApproved(
+      proposerSides,
+      await crossSidesOf(tx, context, approver, outletId, now, last.decidedAt),
+    ) ||
+    !crossApproved(
+      proposerSides,
+      await crossSidesOf(tx, context, approver, outletId, now),
+    )
+  )
+    return null;
   if (payload.data.wfcSeats < (await maxWfcQuota(tx, context, outletId)))
     return null;
   // Review K W1b no. 3: applied late, a version is never back-dated nor
