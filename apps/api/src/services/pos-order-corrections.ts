@@ -1427,6 +1427,15 @@ export async function refundPosOrder(
           );
           depositRefundIdr = Math.min(depositRefundIdr, lineRoom);
           payout = Math.min(payout, lineRoom - depositRefundIdr);
+          // The provider money closes the returned ticket line first (CTO
+          // decision, 2 Dec): what the named lines still hold is net of it, so
+          // a mixed bill never pays the food's cash for a ticket whose money
+          // already left.
+          if (ticketReturned && providerOutIdr > 0)
+            payout = Math.min(
+              payout,
+              Math.max(0, lineRoom - providerOutIdr - depositRefundIdr),
+            );
         }
         capCutIdr = askedIdr - payout - depositRefundIdr;
         if (payout <= 0) {
@@ -1477,6 +1486,8 @@ export async function refundPosOrder(
             given,
             itemIds.map((itemId) => ({ itemId })),
           );
+        // Provider money closes the returned ticket line first.
+        const providerCutIdr = ticketReturned ? providerOutIdr : 0;
         assertPosTicketRefundAmount({
           returnIdr: totalReturnIdr,
           // Money that already went back through the provider (or as a voucher
@@ -1484,11 +1495,14 @@ export async function refundPosOrder(
           // is really left (cash room plus the deposit still to return), so a
           // ticket whose money already left can still be taken back.
           ticketRoomIdr: Math.min(
-            roomOfLines(tickets.refundedItemIds),
+            Math.max(0, roomOfLines(tickets.refundedItemIds) - providerCutIdr),
             roomIdr +
               Math.max(0, Number(order.depositAppliedIdr) - depositRefunded),
           ),
-          namedRoomIdr: roomOfLines([...refundedNow.keys()]),
+          namedRoomIdr: Math.max(
+            0,
+            roomOfLines([...refundedNow.keys()]) - providerCutIdr,
+          ),
         });
       }
       const override = await consumeApproval(tx, context, {

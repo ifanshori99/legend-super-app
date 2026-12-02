@@ -315,6 +315,7 @@ async function statusOf(ticketUuid: string): Promise<string> {
 async function payViaProviderAndProviderRefund(
   orderId: string,
   providerRefundIdr: number,
+  paidIdr: number = TICKET_TOTAL_IDR,
 ): Promise<void> {
   const { tenantId } = world.tenant;
   const orderUuid = ulidToUuid(orderId);
@@ -335,7 +336,7 @@ async function payViaProviderAndProviderRefund(
         world.outletA,
         randomUUID().replaceAll("-", "").padEnd(64, "0"),
         `F6A-${linkId.slice(0, 8)}`,
-        TICKET_TOTAL_IDR,
+        paidIdr,
       ],
     );
     await client.query(
@@ -350,7 +351,7 @@ async function payViaProviderAndProviderRefund(
         tenantId,
         world.outletA,
         linkId,
-        TICKET_TOTAL_IDR,
+        paidIdr,
         `f6a-${intentId}`,
         providerRef,
       ],
@@ -360,7 +361,7 @@ async function payViaProviderAndProviderRefund(
          (tenant_id, outlet_id, payment_intent_id, provider, provider_ref, method,
           source, amount_idr, received_at)
        VALUES ($1, $2, $3, 'doit', $4, 'qris', 'verified_webhook', $5, now())`,
-      [tenantId, world.outletA, intentId, providerRef, TICKET_TOTAL_IDR],
+      [tenantId, world.outletA, intentId, providerRef, paidIdr],
     );
     await client.query(
       `UPDATE pos_order_tenders
@@ -515,6 +516,28 @@ describe("F6a refund of a ticket line pays its full value", () => {
     expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
     expect((await ticketState(world, bought.ticketId)).status).toBe("refunded");
     expect(await refundedIdr(bought.orderId)).toBe(leftIdr);
+  });
+
+  it("F6A-16 mixed bill: the provider returned the ticket's money, so taking the ticket back pays no cash, and the food stays refundable", async () => {
+    const bill = await paidMixedOrder();
+    const ticket = await linkTicket(bill.orderId, bill.ticketLine);
+    await payViaProviderAndProviderRefund(
+      bill.orderId,
+      TICKET_TOTAL_IDR,
+      MIXED_TOTAL_IDR,
+    );
+    const taken = await refund(
+      bill.orderId,
+      [bill.ticketLine],
+      TICKET_TOTAL_IDR,
+    );
+    expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
+    expect(await statusOf(ticket)).toBe("refunded");
+    // The food's cash was never paid for the ticket.
+    expect(await refundedIdr(bill.orderId)).toBe(0);
+    const food = await refund(bill.orderId, [bill.kopi], KOPI_TOTAL_IDR);
+    expect(food.status, JSON.stringify(food.body)).toBeLessThan(300);
+    expect(await refundedIdr(bill.orderId)).toBe(KOPI_TOTAL_IDR);
   });
 
   it("F6A-11 mixed bill: a refund that names the food never pays the ticket's money (422 TICKET_REFUND_OVER_LINES)", async () => {
