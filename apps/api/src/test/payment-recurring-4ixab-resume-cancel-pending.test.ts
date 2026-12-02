@@ -433,4 +433,54 @@ describe("4ixab resume racing a CANCEL_PENDING park", () => {
     expect(fake.state.resumes).toBe(1);
     expect(await alertCount()).toBe(before + 1);
   });
+
+  it("4ixab a status change after DOIT confirmed the resume: needs_reconcile, one alert, the call fails", async () => {
+    flag.DOIT_RECURRING_ENABLED = true;
+    const subId = await seedSubscription("paused");
+    const fake = fakeResumeClient(undefined, async () => {
+      await owner.query(
+        "UPDATE payment_recurring_subscriptions SET status = 'past_due', paused_at = NULL WHERE id = $1",
+        [subId],
+      );
+    });
+    const before = await alertCount();
+
+    await expect(
+      resumeSubscription(context(), subId, new Date(), fake.deps),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+
+    expect(fake.state.resumes).toBe(1);
+    expect(await stateOf(subId)).toEqual({
+      status: "needs_reconcile",
+      reason: "RESPONSE_MISMATCH",
+    });
+    expect(await alertCount()).toBe(before + 1);
+  });
+
+  it("4ixab a live (customer, plan) row that appears after DOIT confirmed the resume: needs_reconcile, one alert, the call fails", async () => {
+    flag.DOIT_RECURRING_ENABLED = true;
+    const subId = await seedSubscription("paused");
+    const fake = fakeResumeClient(undefined, async () => {
+      await owner.query(
+        `INSERT INTO payment_recurring_subscriptions (id, tenant_id, outlet_id, plan_id, customer_profile_id, provider_subscription_id, status,
+                current_period_start, current_period_end, activated_at, gateway_integration_id)
+         SELECT $2, tenant_id, outlet_id, plan_id, customer_profile_id, $3, 'active',
+                current_period_start, current_period_end, activated_at, gateway_integration_id
+           FROM payment_recurring_subscriptions WHERE id = $1`,
+        [subId, randomUUID(), `sub_${unique()}`],
+      );
+    });
+    const before = await alertCount();
+
+    await expect(
+      resumeSubscription(context(), subId, new Date(), fake.deps),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+
+    expect(fake.state.resumes).toBe(1);
+    expect(await stateOf(subId)).toEqual({
+      status: "needs_reconcile",
+      reason: "RESPONSE_MISMATCH",
+    });
+    expect(await alertCount()).toBe(before + 1);
+  });
 });

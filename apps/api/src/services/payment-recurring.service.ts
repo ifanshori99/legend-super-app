@@ -1227,6 +1227,58 @@ async function parkFailedStop(
   }
 }
 
+/** legend-4ixab: DOIT confirmed a resume (it bills again) but the local row could
+ * not follow. Never silent: the row becomes `needs_reconcile` (a CANCEL_PENDING
+ * or PLAN_MISMATCH marker stays, so resume stays refused; a cancelled row stays
+ * cancelled) and the supervisors get one idempotent alert. If another unresolved
+ * row holds the (customer, plan) slot the row keeps its status, the alert still
+ * goes out. Runs in its own transaction, so the caller's failure cannot undo it. */
+async function parkConfirmedResume(
+  context: ScopedTenantContext,
+  current: PaymentRecurringSubscription,
+  attemptKey: string,
+  now: Date,
+): Promise<void> {
+  const tenantId = context.tenant.tenantId;
+  const t = paymentRecurringSubscriptions;
+  await withTenant(db, context, async (tx) => {
+    try {
+      await tx.transaction((savepoint) =>
+        savepoint
+          .update(t)
+          .set({
+            status: "needs_reconcile",
+            reconcileReason: sql`CASE WHEN ${t.reconcileReason} IN (${CANCEL_PENDING}, 'PLAN_MISMATCH') THEN ${t.reconcileReason} ELSE 'RESPONSE_MISMATCH' END`,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(t.tenantId, tenantId),
+              eq(t.id, current.id),
+              ne(t.status, "cancelled"),
+            ),
+          ),
+      );
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+    }
+    logger.error(
+      { subscriptionId: current.id },
+      "DOIT confirmed a resume the local row could not follow: needs_reconcile",
+    );
+    await alertResumeBillingParked(
+      tx,
+      context,
+      {
+        subscriptionId: current.id,
+        outletId: current.outletId,
+        attemptKey,
+      },
+      now,
+    );
+  });
+}
+
 /** Provider call first, then ONE locked local decision (`SELECT ... FOR
  * UPDATE`, then update). A provider failure changes nothing. DOIT has already
  * paused/cancelled when the local write runs, so the local row follows, with
@@ -1424,9 +1476,10 @@ async function changeSubscription(
     );
   }
 
-  // Set when DOIT confirmed a resume (it bills again) but the row was parked
-  // as CANCEL_PENDING meanwhile: the park is committed, then the call fails.
-  let resumedWhileParked = false;
+  // Set when DOIT confirmed a resume (it bills again) but the local row could
+  // not follow (parked as CANCEL_PENDING, moved status, or the live index): the
+  // row is parked and alarmed in its own transaction, then the call fails.
+  let resumeRefusedAfterConfirm: string | null = null;
   const result = await withTenant(db, context, async (tx) => {
     const [locked] = await tx
       .select()
@@ -1447,47 +1500,18 @@ async function changeSubscription(
       if (action === "pause")
         throw new CoreError("CONFLICT", CANCEL_PENDING_MESSAGE);
       // DOIT already confirmed the resume, so it may bill this row again: never
-      // silent. Write `needs_reconcile` explicitly (the marker stays, so resume
-      // stays refused and only a confirmed cancel closes it), alarm the
-      // supervisors once, and fail the call after this commit.
-      await tx
-        .update(paymentRecurringSubscriptions)
-        .set({
-          status: "needs_reconcile",
-          reconcileReason: CANCEL_PENDING,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(paymentRecurringSubscriptions.tenantId, tenantId),
-            eq(paymentRecurringSubscriptions.id, locked.id),
-          ),
-        );
-      await alertResumeBillingParked(
-        tx,
-        context,
-        {
-          subscriptionId: locked.id,
-          outletId: locked.outletId,
-          attemptKey: key,
-        },
-        now,
-      );
-      logger.warn(
-        { subscriptionId: locked.id },
-        "DOIT confirmed a resume of a CANCEL_PENDING subscription: needs_reconcile",
-      );
-      resumedWhileParked = true;
+      // silent (see `parkConfirmedResume`, run after this transaction ends).
+      resumeRefusedAfterConfirm = CANCEL_PENDING_MESSAGE;
       return locked;
     }
 
     if (action === "resume") {
       // The decision was made on this status; anything else moved it.
-      if (locked.status !== current.status)
-        throw new CoreError(
-          "CONFLICT",
-          "Status langganan sudah berubah. Muat ulang lalu coba lagi.",
-        );
+      if (locked.status !== current.status) {
+        resumeRefusedAfterConfirm =
+          "Status langganan sudah berubah. Muat ulang lalu coba lagi.";
+        return locked;
+      }
     } else {
       // Never move a cancelled row back to paused; already there: no-op.
       if (locked.status === "cancelled") return locked;
@@ -1546,18 +1570,23 @@ async function changeSubscription(
     return action === "resume"
       ? withDuePromotion(tx, tenantId, updated, now)
       : updated;
-  }).catch((error: unknown) => {
+  }).catch(async (error: unknown) => {
     // A resume back to pending / active meets the live (customer, plan) index
     // when a new start already holds that slot: refuse, do not leak a 23505.
-    if (action === "resume" && isUniqueViolation(error))
+    // DOIT already confirmed the resume, so the row is parked and alarmed.
+    if (action === "resume" && isUniqueViolation(error)) {
+      await parkConfirmedResume(context, current, key, now);
       throw new CoreError(
         "CONFLICT",
         "Pelanggan ini sudah memiliki langganan lain yang aktif untuk paket ini. Batalkan salah satunya lebih dulu.",
       );
+    }
     throw error;
   });
-  if (resumedWhileParked)
-    throw new CoreError("CONFLICT", CANCEL_PENDING_MESSAGE);
+  if (resumeRefusedAfterConfirm !== null) {
+    await parkConfirmedResume(context, current, key, now);
+    throw new CoreError("CONFLICT", resumeRefusedAfterConfirm);
+  }
   return result;
 }
 

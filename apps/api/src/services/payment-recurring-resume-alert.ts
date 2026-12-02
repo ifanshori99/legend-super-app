@@ -69,7 +69,7 @@ export async function alertResumeBillingParked(
       );
     });
   } catch (err) {
-    logger.warn(
+    logger.error(
       { err, tenantId, subscriptionId: input.subscriptionId },
       "Resume billing parked: notification failed",
     );
