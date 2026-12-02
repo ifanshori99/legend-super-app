@@ -63,7 +63,11 @@ import { accessSectionHandlers } from "./tenant-config-access.ts";
 import { coreSectionHandlers } from "./tenant-config-core.ts";
 import { financeSectionHandlers } from "./tenant-config-finance.ts";
 import { prefillImportKeys } from "./tenant-config-keys.ts";
-import { lockChartOfAccounts } from "./tenant-config-locks.ts";
+import {
+  lockChartOfAccounts,
+  lockServiceChargeConfig,
+  lockTaxConfig,
+} from "./tenant-config-locks.ts";
 import { outletSectionHandlers } from "./tenant-config-outlet.ts";
 import {
   ConfigImportError,
@@ -487,10 +491,11 @@ export async function importConfig(
   let applying = false;
   try {
     return await withTenant(db, ctx, async (tx) => {
-      // Chart locks first (lock order 1, tenant-config-locks.ts): owner
-      // mapping writers hold them while waiting for a tenant KEY SHARE, so
-      // taking them after the row lock below could deadlock. The finance
-      // handler re-checks the entity list after the row lock.
+      // Config locks first, in the order of tenant-config-locks.ts (1 chart,
+      // 3 tax, 4 service charge): owner writers hold them while waiting for a
+      // tenant KEY SHARE, so taking them after the row lock below could
+      // deadlock. The finance handler re-checks the entity list after the
+      // row lock.
       if (toRun.some((handler) => handler.section === "chart_of_accounts")) {
         const chartEntities = await tx
           .select({ id: legalEntities.id })
@@ -500,6 +505,14 @@ export async function importConfig(
         for (const entity of chartEntities)
           await lockChartOfAccounts(tx, targetTenantId, entity.id);
       }
+      // Then tax (3) and service charge (4), same reason: the owner tax and
+      // service-charge writers hold their lock while they wait for a tenant
+      // KEY SHARE (FK), which the row lock below would block. The section
+      // handlers take them again (re-entrant).
+      if (toRun.some((handler) => handler.section === "tax_rules"))
+        await lockTaxConfig(tx, targetTenantId);
+      if (toRun.some((handler) => handler.section === "service_charge_rules"))
+        await lockServiceChargeConfig(tx, targetTenantId);
 
       // Serialise imports (and package/status changes) of the target.
       const [locked] = await tx
