@@ -23,9 +23,11 @@
 //
 // Lock order is the one of `createRefund`: order row, then intent row, then the
 // close row.
+import { AccessError, assertSurfaceAccess } from "@starter/shared/access";
 import {
   createUlid,
   encodeCursor,
+  userIdSchema,
   type ScopedTenantContext,
 } from "@starter/shared/core";
 import * as contract from "@starter/shared/payment/admin";
@@ -45,8 +47,14 @@ import { recordAudit } from "./core-audit.ts";
 import { idempotentPaymentAdminWrite } from "./payment-admin-idempotency.ts";
 import { authorize, refundableBalance } from "./payment-admin.service.ts";
 import { assertNotProviderRefunded } from "./payment-provider-refunded-guard.ts";
-import { appendPaymentEvent } from "./payment-support.ts";
-import type { Tx } from "./permission-resolver.ts";
+import {
+  appendPaymentEvent,
+  assertPaymentPermission,
+} from "./payment-support.ts";
+import {
+  loadTenantAccessInTransaction,
+  type Tx,
+} from "./permission-resolver.ts";
 import { owedPartOf } from "./pos-refund-gateway-followup.ts";
 import { parseFollowupCursor } from "./system-refund-followup.ts";
 
@@ -292,11 +300,61 @@ export async function proposePosGatewayManualClose(
   });
 }
 
+/** The outlet supervisor permission every ops action on refund money needs. */
+const SUPERVISOR_PERMISSION = "pos.refund.approve";
+
+/**
+ * Who may approve (same as `assertOpsActor` of the refund service):
+ * payment.reconcile and pos.refund.approve at the close's outlet, and the
+ * dashboard surface (MFA when a role requires it). The proposer is refused
+ * separately (409 APPROVER_IS_PROPOSER).
+ */
+async function assertApprover(
+  tx: Tx,
+  context: ScopedTenantContext,
+  actor: string,
+  outletId: string,
+  mfaVerified: boolean,
+  now: Date,
+): Promise<void> {
+  await authorize(tx, context, actor, "payment.reconcile", outletId);
+  try {
+    await assertPaymentPermission(
+      tx,
+      context,
+      actor,
+      SUPERVISOR_PERMISSION,
+      { type: "outlet", id: outletId },
+      now,
+    );
+  } catch (error) {
+    if (error instanceof AccessError)
+      throw new AccessError(
+        "PERMISSION_DENIED",
+        "Your account cannot perform this action.",
+      );
+    throw error;
+  }
+  const access = await loadTenantAccessInTransaction(tx, context, actor);
+  assertSurfaceAccess({
+    principal: {
+      tenantId: context.tenant.tenantId,
+      userId: userIdSchema.parse(actor),
+      assignments: access.assignments,
+    },
+    roles: access.roles,
+    surface: "dashboard",
+    mfaVerified,
+    now: access.clock ?? now,
+  });
+}
+
 export async function approvePosGatewayManualClose(
   context: ScopedTenantContext,
   actor: string,
   params: { closeId: string },
   input: contract.ApproveRefundInput,
+  options: { readonly mfaVerified: boolean },
 ): Promise<View> {
   const body = contract.approveRefundInputSchema.parse(input);
   return withTenant(db, context, async (tx) => {
@@ -311,7 +369,14 @@ export async function approvePosGatewayManualClose(
         ),
       );
     if (!probe) throw notFound();
-    await authorize(tx, context, actor, "payment.reconcile", probe.outletId);
+    await assertApprover(
+      tx,
+      context,
+      actor,
+      probe.outletId,
+      options.mfaVerified,
+      await dbNow(tx),
+    );
     if (probe.proposedBy === actor)
       throw conflict(
         "APPROVER_IS_PROPOSER",

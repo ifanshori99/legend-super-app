@@ -352,6 +352,7 @@ paymentAdminRouter.post(
         actor(req),
         contract.approvePosGatewayManualClose.params.parse(req.params),
         contract.approvePosGatewayManualClose.body.parse(req.body),
+        { mfaVerified: (await sessionMfaVerifiedAt(req)) !== null },
       ),
     });
   },

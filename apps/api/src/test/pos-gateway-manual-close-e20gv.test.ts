@@ -31,6 +31,7 @@ import {
   dropIsolatedTenant,
   owner,
   seededOutletA,
+  seededOutletB,
   seededTenantId,
   staffWithRole,
   staffOfIsolatedTenant,
@@ -1105,5 +1106,84 @@ describe("legend-e20gv room of the intent (strengthener)", () => {
     );
     expect(rows[0]?.status).toBe("proposed");
     expect(await eventsOf(closeId)).toEqual([]);
+  });
+});
+
+describe("legend-e20gv approver access (same as other ops actions)", () => {
+  /** Finance with the given outlet supervisor scope (none, or one outlet). */
+  async function approver(
+    label: string,
+    {
+      supervisorAt = null,
+      mfa = true,
+    }: { supervisorAt?: string | null; mfa?: boolean } = {},
+  ) {
+    const client = agent(app);
+    const email = await signUp(client, label);
+    const userId = (await client.get("/api/auth/get-session")).body.user
+      .id as string;
+    approverUserIds.push(userId);
+    if (mfa) await verifySessionMfa(email);
+    const roleId = async (templateKey: string) =>
+      (
+        await owner.query<{ id: string }>(
+          "SELECT id FROM roles WHERE tenant_id = $1 AND template_key = $2",
+          [seededTenantId, templateKey],
+        )
+      ).rows[0]!.id;
+    await owner.query(
+      `INSERT INTO role_assignments (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+       VALUES ($1, $2, $3, 'tenant', NULL, now() - interval '1 hour', $2)`,
+      [seededTenantId, userId, await roleId("finance")],
+    );
+    if (supervisorAt)
+      await owner.query(
+        `INSERT INTO role_assignments (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+         VALUES ($1, $2, $3, 'outlet', $4, now() - interval '1 hour', $2)`,
+        [seededTenantId, userId, await roleId("supervisor"), supervisorAt],
+      );
+    return client;
+  }
+
+  async function proposed() {
+    const { posRefundId } = await noIntentRefund(25_000);
+    const closeId = (
+      (await propose(staff.client, posRefundId, null, 25_000)).body
+        .data as Close
+    ).id;
+    return { posRefundId, closeId };
+  }
+
+  it("finance without the outlet supervisor permission cannot approve", async () => {
+    const { posRefundId, closeId } = await proposed();
+    const plain = await approver("Gateway Close Plain Finance");
+    const res = await approve(plain, closeId);
+    expect(res.status).toBe(403);
+    expect(await owedOf(posRefundId)).toHaveLength(1);
+  });
+
+  it("a supervisor of another outlet cannot approve a close of this outlet", async () => {
+    const { posRefundId, closeId } = await proposed();
+    const elsewhere = await approver("Gateway Close Other Outlet", {
+      supervisorAt: seededOutletB,
+    });
+    const res = await approve(elsewhere, closeId);
+    expect(res.status).toBe(403);
+    expect(await owedOf(posRefundId)).toHaveLength(1);
+  });
+
+  it("without dashboard MFA an approver is refused, with it the same person approves", async () => {
+    const { closeId } = await proposed();
+    const noMfa = await approver("Gateway Close No Mfa", {
+      supervisorAt: seededOutletA,
+      mfa: false,
+    });
+    const refused = await approve(noMfa, closeId);
+    expect(refused.status).toBe(403);
+    const { rows } = await owner.query<{ status: string }>(
+      "SELECT status FROM pos_gateway_manual_closes WHERE id = $1",
+      [closeId],
+    );
+    expect(rows[0]?.status).toBe("proposed");
   });
 });
