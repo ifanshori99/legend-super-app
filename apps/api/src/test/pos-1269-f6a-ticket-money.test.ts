@@ -688,7 +688,7 @@ describe("F6a refund of a ticket line pays its full value", () => {
     ).toBe(0);
   });
 
-  it("F6A-19 a deposit order the provider also returned: the ticket floor holds the deposit in proportion, and the floor itself is an amount that pays the floor (legend-zt3hm, legend-rblj8)", () => {
+  it("F6A-19 a deposit order the provider also returned: the ticket floor holds the deposit in proportion, so asking the ticket's value passes (legend-zt3hm)", () => {
     // Bill 100.000 = cash 60.000 + deposit 40.000; the provider returned 30.000
     // of the cash, so the cash room is 30.000. The ticket line holds 70.000.
     const input = {
@@ -698,45 +698,29 @@ describe("F6a refund of a ticket line pays its full value", () => {
       paidInIdr: 100_000,
     };
     const ticketLinesIdr = 70_000;
-    const depositShareOf = (amountIdr: number) =>
-      depositShareOfRefundIdr({ ...input, amountIdr });
-    // Asking 70.000 returns 28.000 of the deposit, not the whole 40.000.
-    expect(depositShareOf(ticketLinesIdr)).toBe(28_000);
-    // What asking `amountIdr` pays: cash cut to the room plus the deposit share.
-    const paysWhenAsked = (amountIdr: number) =>
-      Math.min(amountIdr - depositShareOf(amountIdr), 30_000) +
-      depositShareOf(amountIdr);
+    const depositShareIdr = depositShareOfRefundIdr({
+      ...input,
+      amountIdr: ticketLinesIdr,
+    });
+    // 70.000 x 40% = 28.000 of the deposit comes back, not the whole 40.000.
+    expect(depositShareIdr).toBe(28_000);
     const floorIdr = ticketRefundRoomIdr({
       ticketLinesIdr,
       roomIdr: 30_000,
-      depositShareOf,
+      depositShareIdr,
     });
-    // Asking the floor pays the floor, one rupiah less pays less than it (the
-    // old floor, 58.000 = 30.000 + the share of the whole 70.000, was an amount
-    // no ask could reach: asking it paid 53.200).
-    expect(floorIdr).toBe(49_999);
-    expect(paysWhenAsked(floorIdr)).toBe(floorIdr);
-    expect(paysWhenAsked(floorIdr - 1)).toBeLessThan(floorIdr);
+    expect(floorIdr).toBe(58_000);
     // Never above the lines, and never above what can go out.
-    expect(paysWhenAsked(ticketLinesIdr)).toBeGreaterThanOrEqual(floorIdr);
     expect(
       ticketRefundRoomIdr({
         ticketLinesIdr: 20_000,
         roomIdr: 30_000,
-        depositShareOf: () => 8_000,
+        depositShareIdr: 8_000,
       }),
     ).toBe(20_000);
-    // A deposit that does not move with the ask (a promo order) is the old rule.
-    expect(
-      ticketRefundRoomIdr({
-        ticketLinesIdr: 70_000,
-        roomIdr: 30_000,
-        depositShareOf: () => 12_000,
-      }),
-    ).toBe(42_000);
   });
 
-  it("F6A-19b a deposit order the provider also returned: the minimum the refusal states is accepted when asked, and one rupiah less is refused, paying only the room and the proportional deposit (legend-rblj8)", async () => {
+  it("F6A-19b a deposit order the provider also returned: typing the minimum the refusal states pays exactly that minimum, with the deposit share of the ticket's value, and one rupiah less is refused (legend-rblj8)", async () => {
     const depositIdr = 20_000;
     const providerIdr = 30_000;
     const bought = await paidTicket(world);
@@ -745,15 +729,12 @@ describe("F6a refund of a ticket line pays its full value", () => {
     const cashIdr = TICKET_TOTAL_IDR - depositIdr;
     await payViaProviderAndProviderRefund(bought.orderId, providerIdr, cashIdr);
     const roomIdr = cashIdr - providerIdr;
-    const shareOf = (amountIdr: number) =>
-      depositShareOfRefundIdr({
-        amountIdr,
-        posRefundedIdr: 0,
-        depositRefundedIdr: 0,
-        depositAppliedIdr: depositIdr,
-        paidInIdr: TICKET_TOTAL_IDR,
-      });
-    // Rp0 refused up front; the refusal states the minimum.
+    // The ticket's net value (77.000 less the provider's 30.000) and its
+    // proportional deposit: floor(47.000 x 20.000 / 77.000).
+    const linesIdr = TICKET_TOTAL_IDR - providerIdr;
+    const shareIdr = Math.floor((linesIdr * depositIdr) / TICKET_TOTAL_IDR);
+    expect(shareIdr).toBe(12_207);
+    // The refusal states the minimum.
     const refused = await refund(bought.orderId, [line], 1_000);
     expect(refused.status, JSON.stringify(refused.body)).toBe(422);
     expect(errorCode(refused.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
@@ -762,24 +743,21 @@ describe("F6a refund of a ticket line pays its full value", () => {
         .exec(refused.body.error.message as string)![1]!
         .replaceAll(".", ""),
     );
-    expect(stated).toBe(36_473);
-    const paysWhenAsked = (amountIdr: number) =>
-      Math.min(amountIdr - shareOf(amountIdr), roomIdr) + shareOf(amountIdr);
-    expect(paysWhenAsked(stated)).toBe(stated);
-    expect(paysWhenAsked(stated - 1)).toBeLessThan(stated);
+    expect(stated).toBe(roomIdr + shareIdr);
+    expect(stated).toBe(39_207);
     const short = await refund(bought.orderId, [line], stated - 1);
     expect(short.status, JSON.stringify(short.body)).toBe(422);
     expect(errorCode(short.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
     expect((await ticketState(world, bought.ticketId)).status).toBe("issued");
     expect(await refundedIdr(bought.orderId)).toBe(0);
     expect(await depositRefundedIdr(bought.orderId)).toBe(0);
-    // The stated minimum is accepted: cash up to the room, the deposit in
-    // proportion, nothing above what the guest still has paid in.
+    // Typing the stated minimum: the cash up to the room and the deposit share
+    // of the ticket's value, exactly the minimum, never more than paid in.
     const taken = await refund(bought.orderId, [line], stated);
     expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
     expect((await ticketState(world, bought.ticketId)).status).toBe("refunded");
     expect(await refundedIdr(bought.orderId)).toBe(roomIdr);
-    expect(await depositRefundedIdr(bought.orderId)).toBe(shareOf(stated));
+    expect(await depositRefundedIdr(bought.orderId)).toBe(shareIdr);
     expect(
       (await refundedIdr(bought.orderId)) +
         (await depositRefundedIdr(bought.orderId)),

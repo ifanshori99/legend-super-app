@@ -240,6 +240,20 @@ export async function turnIntoDepositOrder(
         [tenantId, ulidToUuid(orderId), billIdr - depositIdr],
       );
   });
+  if (billIdr !== undefined) {
+    // The rewritten order must still add up: tender + DP = the order total.
+    const { rows } = await asOwnerTenant(tenantId, (client) =>
+      client.query<{ total: string; tenders: string }>(
+        `SELECT o.total_idr::text AS total,
+                (SELECT coalesce(sum(amount_idr), 0) FROM pos_order_tenders
+                  WHERE tenant_id = o.tenant_id AND order_id = o.id
+                    AND status = 'captured')::text AS tenders
+           FROM orders o WHERE o.tenant_id = $1 AND o.id = $2`,
+        [tenantId, ulidToUuid(orderId)],
+      ),
+    );
+    expect(Number(rows[0]!.tenders) + depositIdr).toBe(Number(rows[0]!.total));
+  }
   const paidAt = new Date().toISOString();
   const receiptEvent = eventEnvelopeSchema.parse({
     id: createUlid(),

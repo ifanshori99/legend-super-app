@@ -1468,6 +1468,45 @@ export async function refundPosOrder(
             given,
             requested,
           );
+          // legend-rblj8: a returned ticket line on a deposit order takes its
+          // deposit share from the lines' net value (what the refusal states),
+          // not from the amount typed: typing the stated minimum then returns
+          // exactly that minimum and leaves no deposit behind without a way
+          // back. The cash is still cut to the room below.
+          if (
+            ticketReturned &&
+            tickets.hadIssuedTicket &&
+            promoRefundedSubtotalIdr === null &&
+            Number(order.depositAppliedIdr) > 0
+          ) {
+            const ticketNetIdr = Math.max(
+              0,
+              lineRoomIdr(
+                order,
+                allItems,
+                refunds.map((row) => ({
+                  ...row,
+                  amountIdr: row.amountIdr + (depositOfRefund.get(row.id) ?? 0),
+                })),
+                given,
+                tickets.refundedItemIds.map((itemId) => ({ itemId })),
+              ) - providerCutIdr,
+            );
+            depositRefundIdr = Math.min(
+              ticketNetIdr,
+              depositShareOfRefundIdr({
+                amountIdr: ticketNetIdr,
+                posRefundedIdr: posRefunded,
+                depositRefundedIdr: depositRefunded,
+                depositAppliedIdr: Number(order.depositAppliedIdr),
+                paidInIdr: paid + Number(order.depositAppliedIdr),
+              }),
+            );
+            payout = Math.min(
+              Math.max(0, askedIdr - depositRefundIdr),
+              roomIdr,
+            );
+          }
           depositRefundIdr = Math.min(depositRefundIdr, lineRoom);
           payout = Math.min(payout, lineRoom - depositRefundIdr);
           // The provider money closes the returned ticket line first (CTO
@@ -1565,13 +1604,13 @@ export async function refundPosOrder(
           ticketRoomIdr: ticketRefundRoomIdr({
             ticketLinesIdr,
             roomIdr,
-            depositShareOf: (amountIdr) =>
+            depositShareIdr:
               promoApplication || depositLeftIdr === 0
                 ? depositLeftIdr
                 : Math.min(
-                    amountIdr,
+                    ticketLinesIdr,
                     depositShareOfRefundIdr({
-                      amountIdr,
+                      amountIdr: ticketLinesIdr,
                       posRefundedIdr: posRefunded,
                       depositRefundedIdr: depositRefunded,
                       depositAppliedIdr: Number(order.depositAppliedIdr),
