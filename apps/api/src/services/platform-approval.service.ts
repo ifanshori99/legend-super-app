@@ -98,6 +98,7 @@ import {
 } from "../db/schema";
 import type { ApprovalStepSnapshot } from "../db/schema/platform-approval";
 import { withTenant } from "../db/tenant";
+import { readDbClock } from "./access.service";
 import { recordAudit } from "./audit-writer";
 import { appendOutbox } from "./core-outbox";
 import {
@@ -1512,13 +1513,15 @@ export async function decideApprovalRequest(
     // legend-ijy8u, 1151: the call may have queued behind the refund
     // scope, chain and role-assignment locks, so every time-based check below
     // uses a clock read after the LAST lock. Fail safe: the later of the
-    // caller's options.now, a refund fact time taken before the lock, and the
-    // server clock wins; the server clock is never skipped, even when the
-    // caller passes an older options.now.
-    const serverAt = new Date(Date.now());
-    let checkAt = serverAt;
-    if (now.getTime() > checkAt.getTime()) checkAt = now;
-    if (decisionAt.getTime() > checkAt.getTime()) checkAt = decisionAt;
+    // caller's options.now, a refund fact time taken before the lock, the app
+    // clock and the database clock wins; neither server clock is ever skipped,
+    // even when the caller passes an older options.now. The DB clock stamps
+    // assignment validity; request deadlines are written with the app clock
+    // (approvalDeadlineAt), so both are compared.
+    const dbAt = await readDbClock(tx);
+    const checkAt = new Date(
+      Math.max(now.getTime(), decisionAt.getTime(), Date.now(), dbAt.getTime()),
+    );
     // The decision is stored at the time it was judged.
     decisionAt = checkAt;
 
