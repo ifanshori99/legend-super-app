@@ -266,6 +266,8 @@ export const orderIssueCharges = pgTable(
     uniqueIndex("order_issue_charges_cash_movement_once_idx")
       .on(table.tenantId, table.cashMovementId)
       .where(sql`${table.cashMovementId} IS NOT NULL`),
+    // legend-orvzn: the held-recovery statement probes the charges per order.
+    index("order_issue_charges_order_idx").on(table.tenantId, table.orderId),
     index("order_issue_charges_session_open_idx")
       .on(table.tenantId, table.tableSessionId)
       .where(sql`${table.status} = 'open'`),
