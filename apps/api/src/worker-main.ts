@@ -123,6 +123,7 @@ import {
   sweepWfcMembershipHolds,
 } from "./services/wfc-membership.service.ts";
 import { handleWfcRefundEvent } from "./services/wfc-refund.service.ts";
+import { sweepWfcCredits } from "./services/wfc-credit.service.ts";
 import { handleProfitShareApprovalResolved } from "./services/profit-share-approval-consumers.ts";
 import { handleReconciliationApprovalResolved } from "./services/payment-reconciliation-approval-consumer.ts";
 import { handleApprovalResolved } from "./services/staff-override-consumers.ts";
@@ -861,6 +862,12 @@ const relay = createRelayRuntime({
         await sweepWfcMembershipHolds(context);
       } catch {
         console.error("WFC hold sweep failed");
+      }
+      // W11 (zmtrl.12): the meal credit of a slot that has ended expires.
+      try {
+        await sweepWfcCredits(context);
+      } catch {
+        console.error("WFC credit expiry sweep failed");
       }
     }
     // §3 F39 WFC minimum spend per hour reminder (legend-e24cz); self-throttled.

@@ -52,6 +52,7 @@ import {
   expireDueWfcCredits,
   grantWfcCredit,
   restoreOneWfcCredit,
+  sweepWfcCredits,
   wfcCreditBalance,
 } from "../services/wfc-credit.service.ts";
 import { wfcBusinessDate } from "../services/wfc-settings.ts";
@@ -859,6 +860,33 @@ describe("credit ledger guard", () => {
       "expire",
     ]);
     await expect(insert(claim, "expire", 1)).rejects.toThrow();
+  }, 20_000);
+
+  it("the sweep expires an ended slot's credit once, leaves a running slot, and does nothing on an edge process", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const ended = await seedClaim(member, { endSec: 2 });
+    const running = await seedClaim(member, { endSec: 3_600 });
+    process.env.EDGE_MODE = "true";
+    try {
+      expect(await sweepWfcCredits(scopedContext())).toBe(0);
+    } finally {
+      delete process.env.EDGE_MODE;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2.5 * SECOND));
+    expect(await sweepWfcCredits(scopedContext())).toBeGreaterThanOrEqual(1);
+    expect(await balance(ended)).toBe(0);
+    expect((await entries(ended)).map((e) => e.type)).toEqual([
+      "grant",
+      "expire",
+    ]);
+    expect(await balance(running)).toBe(20_000);
+    // Repeating changes nothing.
+    await sweepWfcCredits(scopedContext());
+    expect((await entries(ended)).map((e) => e.type)).toEqual([
+      "grant",
+      "expire",
+    ]);
+    expect((await entries(running)).map((e) => e.type)).toEqual(["grant"]);
   }, 20_000);
 
   it("is append-only", async () => {

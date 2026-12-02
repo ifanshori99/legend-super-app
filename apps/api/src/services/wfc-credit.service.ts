@@ -29,6 +29,8 @@ import {
   type ScopedTenantContext,
 } from "@starter/shared/core";
 import { eqId } from "../db/branded-ids.ts";
+import { db } from "../db/index.ts";
+import { withTenant } from "../db/tenant.ts";
 import { orders } from "../db/schema/qr-order.ts";
 import { posOrderTenders } from "../db/schema/pos-order.ts";
 import { wfcCreditEntries } from "../db/schema/wfc-credit.ts";
@@ -116,6 +118,18 @@ export async function expireDueWfcCredits(
     });
   }
   return due.rows.length;
+}
+
+/**
+ * Worker sweep (cloud only): one transaction per tenant tick, the database
+ * clock decides, repeating is safe. An edge process never expires credit.
+ */
+export async function sweepWfcCredits(
+  context: ScopedTenantContext,
+): Promise<number> {
+  if (getEdgeRuntimeState().edgeMode || process.env.EDGE_MODE === "true")
+    return 0;
+  return withTenant(db, context, (tx) => expireDueWfcCredits(tx, context));
 }
 
 // ---- What may be spent -------------------------------------------------------
