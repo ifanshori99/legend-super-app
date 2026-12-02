@@ -175,6 +175,7 @@ function toWfcProduct(row: ProductRow): WfcProduct {
             seatFeeIdr: row.seatFeeIdr,
             creditIdr: row.creditIdr,
             durationMinutes: row.durationMinutes,
+            visits: row.wfcKind === "monthly" ? row.sessions : null,
           },
     updatedAt: row.updatedAt.toISOString(),
   });
@@ -282,6 +283,8 @@ type FloorProduct = {
   readonly seatFeeIdr: number;
   readonly creditIdr: number;
   readonly durationMinutes: number | null;
+  /** Visits of a monthly pass (W4), else null. */
+  readonly visits: number | null;
 };
 
 /**
@@ -413,6 +416,7 @@ function floorProductOf(row: ProductRow): FloorProduct | null {
     seatFeeIdr: row.seatFeeIdr,
     creditIdr: row.creditIdr,
     durationMinutes: row.durationMinutes,
+    visits: row.wfcKind === "monthly" ? row.sessions : null,
   };
 }
 

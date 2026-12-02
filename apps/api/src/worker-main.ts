@@ -118,6 +118,10 @@ import {
   handleWfcPaymentPaid,
   sweepWfcHolds,
 } from "./services/wfc-payment-consumer.ts";
+import {
+  handleWfcMembershipPaid,
+  sweepWfcMembershipHolds,
+} from "./services/wfc-membership.service.ts";
 import { handleProfitShareApprovalResolved } from "./services/profit-share-approval-consumers.ts";
 import { handleReconciliationApprovalResolved } from "./services/payment-reconciliation-approval-consumer.ts";
 import { handleApprovalResolved } from "./services/staff-override-consumers.ts";
@@ -385,8 +389,11 @@ const runtime = createWorkerRuntime({
             // Brief 1270 W2, cloud only: a paid WFC link confirms its seat
             // claim on time, or cancels it and files the full refund (late,
             // hold lapsed, sales closed). Re-read under link -> claim locks.
-            if (event.name === "payment.paid" && sweepsCloudOwnedData)
+            if (event.name === "payment.paid" && sweepsCloudOwnedData) {
               await handleWfcPaymentPaid(context, event);
+              // W4: the same for a monthly pass's link.
+              await handleWfcMembershipPaid(context, event);
+            }
             // RSV-03 (legend-lb3c): the guest's confirmation message, written
             // only if the booking is still confirmed now. Cloud only, like the
             // reminder: an edge must not message guests.
@@ -841,6 +848,7 @@ const relay = createRelayRuntime({
     if (sweepsCloudOwnedData) {
       try {
         await sweepWfcHolds(context, new Date());
+        await sweepWfcMembershipHolds(context, new Date());
       } catch {
         console.error("WFC hold sweep failed");
       }

@@ -5,7 +5,11 @@
 // - `wfc_seats` (T, E): one sellable seat of a WFC floor zone, code unique per
 //   zone.
 // - `wfc_seat_reservations` (T, E): the one seat claim of every WFC product
-//   (reservation, day pass; the monthly visit joins with W4). The slot is the
+//   (reservation, day pass, monthly visit). A monthly visit (kind `monthly`,
+//   card W4) names its pass (`membership_id`), is born `confirmed` without
+//   money (seat fee, price and paid 0; the pass was paid) and carries the
+//   visit's credit as data; the guard checks it against the pass (active,
+//   period, visits left, one a day). The slot is the
 //   `tstzrange` column `slot` (half-open `[)`; `starts_at` / `ends_at` are
 //   generated from it); the partial EXCLUDE constraint
 //   `wfc_seat_reservations_no_overlap` makes a second active claim of one seat
@@ -44,6 +48,7 @@ import { facilityProducts } from "./facility.ts";
 import { floorZones } from "./floor.ts";
 import { paymentLinks } from "./payment.ts";
 import { outlets, tenants } from "./platform-org.ts";
+import { wfcMemberships } from "./wfc-membership.ts";
 import { wfcBusinessSettings } from "./wfc-settings.ts";
 
 /** PostgreSQL `tstzrange`, written as the text literal `[start,end)`. */
@@ -142,6 +147,8 @@ export const wfcSeatReservations = pgTable(
     paymentLinkTokenSealed: text("payment_link_token_sealed"),
     /** Set while `pending_payment`: the sweep releases the seat after it. */
     holdExpiresAt: timestamp("hold_expires_at", { withTimezone: true }),
+    /** The monthly pass of a visit (kind `monthly`), else null (W4). */
+    membershipId: uuid("membership_id"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -195,6 +202,21 @@ export const wfcSeatReservations = pgTable(
         paymentLinks.id,
       ],
     }),
+    foreignKey({
+      name: "wfc_seat_reservations_membership_fk",
+      columns: [table.tenantId, table.outletId, table.membershipId],
+      foreignColumns: [
+        wfcMemberships.tenantId,
+        wfcMemberships.outletId,
+        wfcMemberships.id,
+      ],
+    }),
+    // W4: one visit a day per pass; a cancelled visit gives the day back.
+    uniqueIndex("wfc_seat_reservations_visit_day_key")
+      .on(table.tenantId, table.membershipId, table.businessDate)
+      .where(
+        sql`${table.membershipId} IS NOT NULL AND ${table.status} <> 'cancelled'`,
+      ),
     index("wfc_seat_reservations_customer_idx").on(
       table.tenantId,
       table.customerProfileId,
@@ -214,7 +236,7 @@ export const wfcSeatReservations = pgTable(
       .where(sql`${table.status} = 'pending_payment'`),
     check(
       "wfc_seat_reservations_kind_check",
-      sql`${table.kind} IN ('day_pass', 'seat_reservation') AND ${table.access} IN ('off_peak', 'all_day')`,
+      sql`${table.kind} IN ('day_pass', 'seat_reservation', 'monthly') AND ${table.access} IN ('off_peak', 'all_day') AND (${table.kind} <> 'monthly' OR ${table.access} = 'off_peak') AND (${table.kind} = 'monthly') = (${table.membershipId} IS NOT NULL)`,
     ),
     check(
       "wfc_seat_reservations_status_check",
@@ -226,16 +248,17 @@ export const wfcSeatReservations = pgTable(
     ),
     check(
       "wfc_seat_reservations_amount_check",
-      sql`${table.seatFeeIdr} > 0 AND ${table.creditIdr} > 0 AND ${table.priceIdr} = ${table.seatFeeIdr} + ${table.creditIdr} AND ${table.floorPerHourIdr} > 0 AND ${table.paidIdr} IN (0, ${table.priceIdr}) AND ${table.refundedIdr} >= 0 AND ${table.refundedIdr} <= ${table.paidIdr}`,
+      sql`(${table.kind} <> 'monthly' AND ${table.seatFeeIdr} > 0 AND ${table.creditIdr} > 0 AND ${table.priceIdr} = ${table.seatFeeIdr} + ${table.creditIdr} AND ${table.floorPerHourIdr} > 0 AND ${table.paidIdr} IN (0, ${table.priceIdr}) AND ${table.refundedIdr} >= 0 AND ${table.refundedIdr} <= ${table.paidIdr}) OR (${table.kind} = 'monthly' AND ${table.seatFeeIdr} = 0 AND ${table.creditIdr} > 0 AND ${table.priceIdr} = 0 AND ${table.floorPerHourIdr} > 0 AND ${table.paidIdr} = 0 AND ${table.refundedIdr} = 0)`,
     ),
     check(
       "wfc_seat_reservations_link_check",
       sql`(${table.paymentLinkId} IS NULL) = (${table.paymentLinkExpiresAt} IS NULL) AND (${table.paidIdr} = 0 OR ${table.paymentLinkId} IS NOT NULL)`,
     ),
-    // The seat is issued only after full payment through a link.
+    // The seat is issued only after full payment through a link; a monthly
+    // visit was paid with its pass and never holds money or a link itself.
     check(
       "wfc_seat_reservations_paid_check",
-      sql`${table.status} NOT IN ('confirmed', 'checked_in', 'completed', 'no_show', 'refunded') OR (${table.paidIdr} = ${table.priceIdr} AND ${table.paymentLinkId} IS NOT NULL)`,
+      sql`(${table.kind} = 'monthly' AND ${table.status} NOT IN ('pending_payment', 'refunded') AND ${table.paymentLinkId} IS NULL) OR (${table.kind} <> 'monthly' AND (${table.status} NOT IN ('confirmed', 'checked_in', 'completed', 'no_show', 'refunded') OR (${table.paidIdr} = ${table.priceIdr} AND ${table.paymentLinkId} IS NOT NULL)))`,
     ),
     // Only a fully refunded claim is `refunded`; a claim that holds or used the
     // seat is never refunded at the same time.

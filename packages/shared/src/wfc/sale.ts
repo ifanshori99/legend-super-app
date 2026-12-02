@@ -40,6 +40,8 @@ export const wfcSaleProductSchema = z.strictObject({
   seatFeeIdr: nonnegativeIdr,
   creditIdr: nonnegativeIdr,
   durationMinutes: z.number().int().min(1).nullable(),
+  /** Visits of one monthly period (credit per visit); null for other kinds. */
+  visits: z.number().int().min(1).nullable(),
 });
 export type WfcSaleProduct = z.infer<typeof wfcSaleProductSchema>;
 

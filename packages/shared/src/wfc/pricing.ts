@@ -198,9 +198,43 @@ export function checkWfcSlotFloor(
 }
 
 /**
+ * A monthly pass against its floor (card W4), worst case: every visit used for
+ * its full length (all off-peak, the only hours it sells) and every visit's
+ * credit spent. Floor = visits x the floor of one visit; contribution = the
+ * whole pass (seat fee + credit x visits).
+ */
+export function checkWfcMonthlyFloor(
+  settings: WfcFloorSettings,
+  pass: {
+    readonly seatFeeIdr: number;
+    readonly creditIdr: number;
+    readonly visits: number;
+  },
+  visitMinutes: number,
+  serviceChargeBp: number,
+): WfcFloorCheck {
+  assertPositiveInt("visits", pass.visits);
+  const floorIdr =
+    wfcSlotFloorIdr(settings, {
+      peakMinutes: 0,
+      offPeakMinutes: visitMinutes,
+    }) * pass.visits;
+  const contributionIdr = wfcContributionIdr(
+    {
+      seatFeeIdr: pass.seatFeeIdr,
+      creditIdr: Number(BigInt(pass.creditIdr) * BigInt(pass.visits)),
+    },
+    settings,
+    { serviceChargeBp },
+  );
+  return { floorIdr, contributionIdr, ok: contributionIdr >= floorIdr };
+}
+
+/**
  * A product against its floor before any slot is known: every minute it may be
  * used counts as peak unless the product sells off-peak only. `minutes` is the
- * reservation length, or for a day pass the longest open day of its facility.
+ * reservation (or visit) length, or for a day pass the longest open day of its
+ * facility. A monthly pass (`visits` set) is checked by `checkWfcMonthlyFloor`.
  */
 export function checkWfcProductFloor(
   settings: WfcFloorSettings,
@@ -208,10 +242,21 @@ export function checkWfcProductFloor(
     readonly access: WfcAccess;
     readonly seatFeeIdr: number;
     readonly creditIdr: number;
+    readonly visits?: number | null;
   },
   minutes: number,
   serviceChargeBp: number,
 ): WfcFloorCheck {
+  if (product.visits !== undefined && product.visits !== null) {
+    if (product.access !== "off_peak")
+      throw new RangeError("a monthly pass is off-peak only");
+    return checkWfcMonthlyFloor(
+      settings,
+      { ...product, visits: product.visits },
+      minutes,
+      serviceChargeBp,
+    );
+  }
   return checkWfcSlotFloor(
     settings,
     product,

@@ -483,7 +483,9 @@ export const facilityProducts = pgTable(
      * facility may carry a kind (the service enforces the facility type); null
      * = ordinary product. `facility_products_wfc_check` ties the columns
      * together: price = seat fee + credit, and no menu item, so no till, package
-     * or ticket door can sell it.
+     * or ticket door can sell it. A monthly pass (card W4) is off-peak only,
+     * `sessions` is its visits per period and price = seat fee + credit x
+     * visits; `duration_minutes` is then the length of one visit.
      */
     wfcKind: varchar("wfc_kind", { length: 20 }).$type<WfcProductKind>(),
     wfcAccess: varchar("wfc_access", { length: 10 }).$type<WfcAccess>(),
@@ -519,7 +521,7 @@ export const facilityProducts = pgTable(
     // IS NOT NULL is spelled out: a NULL comparison would pass a CHECK.
     check(
       "facility_products_wfc_check",
-      sql`(${table.wfcKind} IS NULL AND ${table.wfcAccess} IS NULL AND ${table.seatFeeIdr} IS NULL AND ${table.creditIdr} IS NULL AND ${table.durationMinutes} IS NULL) OR (${table.wfcKind} IS NOT NULL AND ${table.wfcKind} IN ('day_pass', 'seat_reservation') AND ${table.wfcAccess} IS NOT NULL AND ${table.wfcAccess} IN ('off_peak', 'all_day') AND ${table.type} = 'single' AND ${table.menuItemId} IS NULL AND ${table.sessions} = 1 AND ${table.maxPerDay} IS NULL AND ${table.seatFeeIdr} IS NOT NULL AND ${table.seatFeeIdr} > 0 AND ${table.creditIdr} IS NOT NULL AND ${table.creditIdr} > 0 AND ${table.priceIdr} = ${table.seatFeeIdr} + ${table.creditIdr} AND (${table.wfcKind} = 'seat_reservation') = (${table.durationMinutes} IS NOT NULL) AND (${table.durationMinutes} IS NULL OR ${table.durationMinutes} BETWEEN 1 AND 1440))`,
+      sql`(${table.wfcKind} IS NULL AND ${table.wfcAccess} IS NULL AND ${table.seatFeeIdr} IS NULL AND ${table.creditIdr} IS NULL AND ${table.durationMinutes} IS NULL) OR (${table.wfcKind} IS NOT NULL AND ${table.wfcKind} IN ('day_pass', 'seat_reservation', 'monthly') AND ${table.wfcAccess} IS NOT NULL AND ${table.wfcAccess} IN ('off_peak', 'all_day') AND ${table.type} = 'single' AND ${table.menuItemId} IS NULL AND ${table.maxPerDay} IS NULL AND ${table.seatFeeIdr} IS NOT NULL AND ${table.seatFeeIdr} > 0 AND ${table.creditIdr} IS NOT NULL AND ${table.creditIdr} > 0 AND ((${table.wfcKind} <> 'monthly' AND ${table.sessions} = 1 AND ${table.priceIdr} = ${table.seatFeeIdr} + ${table.creditIdr}) OR (${table.wfcKind} = 'monthly' AND ${table.wfcAccess} = 'off_peak' AND ${table.sessions} BETWEEN 1 AND 30 AND ${table.priceIdr} = ${table.seatFeeIdr} + ${table.creditIdr} * ${table.sessions})) AND (${table.wfcKind} <> 'day_pass') = (${table.durationMinutes} IS NOT NULL) AND (${table.durationMinutes} IS NULL OR ${table.durationMinutes} BETWEEN 1 AND 1440))`,
     ),
     check(
       "facility_products_amount_check",
