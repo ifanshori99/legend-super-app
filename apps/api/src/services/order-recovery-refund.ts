@@ -34,10 +34,13 @@ import { and, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import {
   createUlid,
   idr,
+  outletIdSchema,
   toIsoDateTime,
   ulidToUuid,
+  uuidToUlid,
   type ScopedTenantContext,
 } from "@starter/shared/core";
+import { messagesId } from "@starter/shared/i18n";
 import {
   eventEnvelopeSchema,
   type EventEnvelope,
@@ -57,6 +60,7 @@ import { orderItems, orders } from "../db/schema/qr-order.ts";
 import { readDbClock } from "./access.service.ts";
 import { recordAudit } from "./core-audit.ts";
 import { appendOutbox } from "./core-outbox.ts";
+import { notifyOutletSupervisors } from "./edge-sync-conflict-alert.ts";
 import { HttpError } from "../lib/http-error.ts";
 import { logger } from "../lib/logger.ts";
 import {
@@ -86,16 +90,16 @@ import { appendPosEvent, liveDiscountsOf } from "./pos-order-support.ts";
 const RECOVERY_REQUESTER: SystemRefundActor = "system:recovery";
 const REFUND_REASON = "Refund item gagal (ORD-09)";
 const AUDIT_REQUESTED = "order_issue.refund_requested";
-const AUDIT_BLOCKED = "order_issue.refund_blocked";
+export const AUDIT_BLOCKED = "order_issue.refund_blocked";
 const AUDIT_ROUTED_POS = "order_issue.refund_routed_pos";
 const AUDIT_SHORTFALL = "order_issue.refund_shortfall";
 /** An issue whose refunds failed this many times is left to a person. */
 const MAX_FAILED_REFUNDS = 3;
 const AUDIT_REJECTED = "order_issue.refund_rejected";
 const AUDIT_REFILED = "order_issue.refund_refiled";
-const AUDIT_REFILE_BLOCKED = "order_issue.refund_refile_blocked";
+export const AUDIT_REFILE_BLOCKED = "order_issue.refund_refile_blocked";
 /** legend-77vru: the blocked reason of a refund held by an open refund hold. */
-const HELD_BLOCK = "held_by_refund_hold";
+export const HELD_BLOCK = "held_by_refund_hold";
 const HELD_SAVEPOINT = "recovery_refund_held";
 const AUDIT_SAFE_FIELDS = [
   "id",
@@ -1345,7 +1349,7 @@ export async function refileRecoveryRefundAfterFailure(
 
 const MANUAL_REFUND_EVENT = "order_issue.manual_refund_approved";
 
-const AUDIT_REPLAY_FAILED = "order_issue.held_replay_failed";
+export const AUDIT_REPLAY_FAILED = "order_issue.held_replay_failed";
 
 /** Alarm row of a replay that threw on a system close: once per issue and hold. */
 async function auditReplayFailed(
@@ -1393,6 +1397,39 @@ async function auditReplayFailed(
     },
     ["id", "holdId"],
   );
+  // legend-3yi4x: the guest stays short until a person or the worker sweep
+  // runs the refund again, so the outlet's supervisors are told. The audit row
+  // above exists once per issue and hold (early return), so the alarm does too;
+  // its id is new. A savepoint keeps a failed alarm from undoing the
+  // audit row (the follow-up list still carries the item).
+  const alarmCopy = messagesId.paymentAdmin.refundFollowup.heldReplayAlarm;
+  try {
+    await tx.transaction(async (savepoint) => {
+      await notifyOutletSupervisors(
+        savepoint as unknown as Tx,
+        context,
+        {
+          tenantId: context.tenant.tenantId,
+          outletId: outletIdSchema.parse(input.outletId),
+          category: "operational_anomaly",
+          alsoOwners: true,
+          id: createUlid(input.now.getTime()),
+          eventName: "order_issue.held_replay_failed",
+          aggregateType: "order_issue",
+          aggregateId: uuidToUlid(input.issueId),
+          payload: { orderIssueId: input.issueId, holdId: input.holdId },
+          title: alarmCopy.title,
+          body: alarmCopy.body,
+        },
+        input.now,
+      );
+    });
+  } catch (error) {
+    logger.warn(
+      { orderIssueId: input.issueId, error: String(error) },
+      "held ORD-09 refund replay alarm failed",
+    );
+  }
 }
 
 /**

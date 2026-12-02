@@ -169,6 +169,7 @@ import { runMetricsDailyJob } from "./worker/metrics-daily.job.ts";
 import { runDueDepreciation } from "./worker/accounting-depreciation.job.ts";
 import { runPayoutEvidenceBackfillSweep } from "./worker/payout-evidence-backfill.job.ts";
 import { runPayoutGlRecoverySweep } from "./worker/payout-gl-recovery.job.ts";
+import { runHeldRecoveryRefundSweep } from "./worker/held-recovery-refund.job.ts";
 import { runPayoutApprovalReceiptSweep } from "./worker/payout-approval-receipt.job.ts";
 import { runPayoutTrustedReconSweep } from "./worker/payout-trusted-recon.job.ts";
 import { runPaymentGatewayPollJob } from "./worker/payment-gateway-poll.job.ts";
@@ -696,6 +697,13 @@ const relay = createRelayRuntime({
         await runPayoutGlRecoverySweep(context, new Date());
       } catch {
         console.error("Payout GL recovery sweep failed");
+      }
+      // ORD-09 refunds held by a refund hold that is closed by now but were
+      // never filed (legend-3yi4x). Idempotent, bounded, fail closed.
+      try {
+        await runHeldRecoveryRefundSweep(context);
+      } catch {
+        console.error("Held recovery refund sweep failed");
       }
       // Payout proofs from before the stored-byte fingerprints (legend-8vcsg):
       // fills in their hashes so a re-upload is recognised; until it has, the
