@@ -780,6 +780,7 @@ test("F8 tenders: cash change, multi-tender coverage and refund allocation are s
     gateway: 0,
     edc: 0,
     points: 10_000,
+    wfc_credit: 0,
   });
   assert.equal(summary.changeIdr, 4_900);
   pos.assertTenderCoverage(120_100, cashOrderTenders);
@@ -1658,6 +1659,7 @@ test("POS-04 order.paid and order.refunded payloads post balanced WS-07 journals
     paidGatewayIdr: 0,
     paidEdcIdr: 0,
     paidPointsIdr: 10_000,
+    paidWfcCreditIdr: 0,
   };
   assert.ok(journalFor("order.paid", paid).length > 0);
 
@@ -1671,6 +1673,7 @@ test("POS-04 order.paid and order.refunded payloads post balanced WS-07 journals
     refundGatewayClearingIdr: 0,
     refundEdcIdr: 0,
     refundPointsIdr: 10_000,
+    refundWfcCreditIdr: 0,
   };
   const lines = journalFor("order.refunded", refund);
   assert.ok(lines.some((line) => line.creditIdr === 10_000));
