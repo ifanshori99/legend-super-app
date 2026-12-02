@@ -16,7 +16,7 @@
 //      for a new report, which is refunded in full once the hold is closed.
 // HC-5 never more than paid: every order of closes and replays totals <= paid.
 // HC-6 a hold that does not cut (room is enough) files at once.
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -36,6 +36,13 @@ import {
   deliverOrderRecoveryRefundEvent,
   refileRecoveryRefundAfterFailure,
 } from "../services/order-recovery-refund.ts";
+import { HOLD_TRANSACTION_CONFLICT_REASON } from "../services/refund-hold-reasons.ts";
+import { recordProviderRefundInTx } from "../services/payment-provider-partial-refund.ts";
+import {
+  closeFirstPassHoldCoveredByFact,
+  closeUnmatchedHoldOfMatchedRefund,
+} from "../services/payment-webhook.service.ts";
+import { paymentIntents } from "../db/schema/index.ts";
 import { resolveRefundReconHold } from "../services/refund-recon-hold.service.ts";
 import { settleRefundFromChain } from "../services/payment-refund.service.ts";
 import {
@@ -385,5 +392,339 @@ describe("legend-77vru a hold-caused cut of an ORD-09 refund is held, not filed"
     expect(
       await auditCount(made.issueId, "order_issue.refund_blocked", HELD),
     ).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The closes the system makes by itself (review K): a hold nobody resolves by
+// hand must not leave the refund held for good.
+// ---------------------------------------------------------------------------
+
+async function evidenceRefOf(intentId: string): Promise<string> {
+  const { rows } = await owner.query<{ provider_ref: string }>(
+    `SELECT provider_ref FROM payment_evidence
+      WHERE tenant_id = $1 AND payment_intent_id = $2 LIMIT 1`,
+    [w.tenant.tenantId, intentId],
+  );
+  return rows[0]!.provider_ref;
+}
+
+async function holdRow(holdId: string) {
+  const { rows } = await owner.query<{
+    resolved_at: Date | null;
+    resolution: string | null;
+  }>(
+    "SELECT resolved_at, resolution FROM refund_recon_holds WHERE tenant_id = $1 AND id = $2",
+    [w.tenant.tenantId, holdId],
+  );
+  return rows[0]!;
+}
+
+/** The key a live-own hold of (intent, transaction, refund id) is filed under. */
+function liveOwnKey(intentId: string, paymentRef: string, refundId: string) {
+  const hex = createHash("sha256")
+    .update(
+      `refund_recon_hold.live_own\0${w.tenant.tenantId}\0${intentId.toLowerCase()}\0${paymentRef}\0${refundId}`,
+    )
+    .digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+async function insertHold(input: {
+  intentId: string;
+  amountIdr: number;
+  reason: string;
+  webhookEventId: string;
+  providerRefundId: string;
+  paymentRef: string;
+}): Promise<string> {
+  const id = randomUUID();
+  await owner.query(
+    `INSERT INTO refund_recon_holds
+       (id, tenant_id, payment_intent_id, webhook_event_id, provider_refund_id,
+        provider_refund_id_kind, provider_payment_ref, amount_idr, reason)
+     VALUES ($1, $2, $3, $4, $5, 'provider', $6, $7, $8)`,
+    [
+      id,
+      w.tenant.tenantId,
+      input.intentId,
+      input.webhookEventId,
+      input.providerRefundId,
+      input.paymentRef,
+      input.amountIdr,
+      input.reason,
+    ],
+  );
+  return id;
+}
+
+async function insertFact(input: {
+  intentId: string;
+  amountIdr: number;
+  providerRefundId: string;
+  paymentRef: string;
+}) {
+  await owner.query(
+    `INSERT INTO payment_provider_refunds
+       (tenant_id, outlet_id, payment_intent_id, evidence_id, provider, provider_refund_id,
+        refund_id_kind, provider_payment_ref, amount_idr, source)
+     VALUES ($1, $2, $3, NULL, 'doit', $4, 'provider', $5, $6, 'payment_webhook')`,
+    [
+      w.tenant.tenantId,
+      w.tenant.outletId,
+      input.intentId,
+      input.providerRefundId,
+      input.paymentRef,
+      input.amountIdr,
+    ],
+  );
+}
+
+/** What the provider told us, recorded as the webhook does (closes a live-own hold it covers). */
+async function recordProviderFact(
+  intentId: string,
+  providerRefundId: string,
+  paymentRef: string,
+  amountIdr: number,
+) {
+  const context = tenantScope(w.tenant.tenantId);
+  return withTenant(db, context, async (tx) => {
+    await tx
+      .select({ id: paymentIntents.id })
+      .from(paymentIntents)
+      .where(
+        and(
+          eq(paymentIntents.tenantId, context.tenant.tenantId),
+          eq(paymentIntents.id, intentId),
+        ),
+      )
+      .for("update");
+    return recordProviderRefundInTx(
+      tx,
+      context,
+      {
+        provider: "doit",
+        providerRefundId,
+        refundIdKind: "provider",
+        providerPaymentRef: paymentRef,
+        amountIdr,
+        source: "payment_webhook",
+        expectedIntentId: intentId,
+        force: true,
+        quiet: true,
+      },
+      new Date(),
+    );
+  });
+}
+
+describe("legend-77vru holds the system closes by itself replay the held refund", () => {
+  it("HC-7 live-own hold closed by the provider fact: the held refund is filed, once, within what is left", async () => {
+    const made = await paidRoti();
+    const paymentRef = await evidenceRefOf(made.intentId);
+    const refundId = `PRF-${randomBytes(4).toString("hex")}`;
+    const holdId = await insertHold({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      reason:
+        "Refund penyedia dibukukan dengan menghitung refund kami yang belum final (REFUND_LIVE_OWN)",
+      webhookEventId: liveOwnKey(made.intentId, paymentRef, refundId),
+      providerRefundId: refundId,
+      paymentRef,
+    });
+    await deliver(made.event);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+
+    const outcome = await recordProviderFact(
+      made.intentId,
+      refundId,
+      paymentRef,
+      BIG_HOLD,
+    );
+
+    expect(outcome.status).toBe("recorded");
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
+    await deliverAll(made.issueId);
+    await deliverAll(made.issueId);
+    const refunds = await issueRefunds(made.issueId);
+    expect(refunds).toHaveLength(1);
+    // The provider's refund is counted: only what is left of the payment is ours.
+    expect(refunds[0]!.amount_idr).toBe(CART_TOTAL - BIG_HOLD);
+  });
+
+  it("HC-8 conflict hold covered by its fact (automatic): the held refund is filed within what is left", async () => {
+    const made = await paidRoti();
+    const paymentRef = await evidenceRefOf(made.intentId);
+    const refundId = `PRF-${randomBytes(4).toString("hex")}`;
+    const holdId = await insertHold({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      reason: HOLD_TRANSACTION_CONFLICT_REASON,
+      webhookEventId: randomUUID(),
+      providerRefundId: refundId,
+      paymentRef,
+    });
+    await deliver(made.event);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+    await insertFact({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      providerRefundId: refundId,
+      paymentRef,
+    });
+
+    await closeFirstPassHoldCoveredByFact(
+      tenantScope(w.tenant.tenantId),
+      { id: randomUUID() } as never,
+      { refundId, paymentId: paymentRef },
+      new Date(),
+    );
+
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
+    await deliverAll(made.issueId);
+    const refunds = await issueRefunds(made.issueId);
+    expect(refunds).toHaveLength(1);
+    expect(refunds[0]!.amount_idr).toBe(CART_TOTAL - BIG_HOLD);
+  });
+
+  it("HC-9 conflict hold closed as not this intent (our own refund counts it): the held refund is filed in full", async () => {
+    const made = await paidRoti();
+    const paymentRef = await evidenceRefOf(made.intentId);
+    const eventId = randomUUID();
+    const holdId = await insertHold({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      reason: HOLD_TRANSACTION_CONFLICT_REASON,
+      webhookEventId: eventId,
+      providerRefundId: `PRF-${randomBytes(4).toString("hex")}`,
+      paymentRef,
+    });
+    await deliver(made.event);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+    const context = tenantScope(w.tenant.tenantId);
+    const [intent] = await withTenant(db, context, (tx) =>
+      tx
+        .select()
+        .from(paymentIntents)
+        .where(
+          and(
+            eq(paymentIntents.tenantId, context.tenant.tenantId),
+            eq(paymentIntents.id, made.intentId),
+          ),
+        ),
+    );
+
+    await closeUnmatchedHoldOfMatchedRefund(
+      context,
+      { id: eventId } as never,
+      { amountIdr: BIG_HOLD },
+      intent!,
+      null,
+      paymentRef,
+      new Date(),
+    );
+
+    expect((await holdRow(holdId)).resolution).toBe("not_this_intent");
+    await deliverAll(made.issueId);
+    const refunds = await issueRefunds(made.issueId);
+    expect(refunds).toHaveLength(1);
+    expect(refunds[0]!.amount_idr).toBe(ROTI_WANTED);
+  });
+
+  it("HC-10 swap-charge intent: its live-own hold closed by the fact keeps the refund held while the order's hold is open, then files in full", async () => {
+    const made = await paidRoti();
+    const { rows: orderRows } = await owner.query<{ outlet_id: string }>(
+      "SELECT outlet_id FROM orders WHERE tenant_id = $1 AND id = $2",
+      [w.tenant.tenantId, toUuid(made.order.id)],
+    );
+    const outletId = orderRows[0]!.outlet_id;
+    const CHARGE_IDR = 11_550;
+    const linkId = randomUUID();
+    const chargeIntentId = randomUUID();
+    const chargeRef = `CHG-${randomBytes(6).toString("hex")}`;
+    await owner.query(
+      `INSERT INTO payment_links
+         (id, tenant_id, outlet_id, token_hash, reference, subtotal_idr, total_idr, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, '77vru-test')`,
+      [
+        linkId,
+        w.tenant.tenantId,
+        outletId,
+        randomUUID().replaceAll("-", "").padEnd(64, "0"),
+        `C77-${linkId.slice(0, 8)}`,
+        CHARGE_IDR,
+      ],
+    );
+    await owner.query(
+      `INSERT INTO payment_intents
+         (id, tenant_id, outlet_id, payment_link_id, method, provider, amount_idr,
+          idempotency_key, status, instructions, expires_at, paid_at, provider_ref)
+       VALUES ($1, $2, $3, $4, 'qris', 'doit', $5, $6, 'paid',
+               '{"method":"qris","qrPayload":"00020101021226CHG","issuer":null}',
+               now() + interval '1 hour', now(), $7)`,
+      [
+        chargeIntentId,
+        w.tenant.tenantId,
+        outletId,
+        linkId,
+        CHARGE_IDR,
+        `c77-${chargeIntentId}`,
+        chargeRef,
+      ],
+    );
+    await owner.query(
+      `INSERT INTO payment_evidence
+         (tenant_id, outlet_id, payment_intent_id, provider, provider_ref, method,
+          source, amount_idr, received_at)
+       VALUES ($1, $2, $3, 'doit', $4, 'qris', 'verified_webhook', $5, now())`,
+      [w.tenant.tenantId, outletId, chargeIntentId, chargeRef, CHARGE_IDR],
+    );
+    await owner.query(
+      `INSERT INTO order_issue_charges
+         (tenant_id, outlet_id, order_issue_id, order_id, route, status, difference_idr,
+          gross_sales_idr, service_charge_idr, pbjt_idr, amount_idr, payment_intent_id, paid_at)
+       VALUES ($1, $2, $3, $4, 'qr_link', 'paid', 10000, 10000, 500, 1050, $5, $6, now())`,
+      [
+        w.tenant.tenantId,
+        outletId,
+        made.issueId,
+        toUuid(made.order.id),
+        CHARGE_IDR,
+        chargeIntentId,
+      ],
+    );
+    // The order's payment held for 70.000 and the charge's payment for all 11.550:
+    // 20.090 + 0 left, under the 20.790 wanted.
+    const orderHold = await openHold(made.intentId, 70_000);
+    const refundId = `PRF-${randomBytes(4).toString("hex")}`;
+    const chargeHold = await insertHold({
+      intentId: chargeIntentId,
+      amountIdr: CHARGE_IDR,
+      reason:
+        "Refund penyedia dibukukan dengan menghitung refund kami yang belum final (REFUND_LIVE_OWN)",
+      webhookEventId: liveOwnKey(chargeIntentId, chargeRef, refundId),
+      providerRefundId: refundId,
+      paymentRef: chargeRef,
+    });
+    await deliver(made.event);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+    expect(
+      await auditCount(made.issueId, "order_issue.refund_blocked", HELD),
+    ).toBe(1);
+
+    await recordProviderFact(chargeIntentId, refundId, chargeRef, CHARGE_IDR);
+    expect((await holdRow(chargeHold)).resolution).toBe(
+      "counted_against_intent",
+    );
+    // The order's own hold is still open: still held, nothing filed.
+    await deliverAll(made.issueId);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+
+    await closeHold(orderHold, "not_this_intent");
+    await deliverAll(made.issueId);
+
+    const refunds = await issueRefunds(made.issueId);
+    expect(refunds).toHaveLength(1);
+    expect(refunds[0]!.amount_idr).toBe(ROTI_WANTED);
   });
 });

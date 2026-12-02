@@ -54,6 +54,7 @@ import { paymentIntents, paymentRefunds } from "../db/schema/index.ts";
 import { paymentAdminIdempotency } from "../db/schema/payment-admin.ts";
 import { posOrders } from "../db/schema/pos-order.ts";
 import { orderItems, orders } from "../db/schema/qr-order.ts";
+import { readDbClock } from "./access.service.ts";
 import { recordAudit } from "./core-audit.ts";
 import { appendOutbox } from "./core-outbox.ts";
 import { HttpError } from "../lib/http-error.ts";
@@ -94,6 +95,7 @@ const AUDIT_REFILED = "order_issue.refund_refiled";
 const AUDIT_REFILE_BLOCKED = "order_issue.refund_refile_blocked";
 /** legend-77vru: the blocked reason of a refund held by an open refund hold. */
 const HELD_BLOCK = "held_by_refund_hold";
+const HELD_SAVEPOINT = "recovery_refund_held";
 const AUDIT_SAFE_FIELDS = [
   "id",
   "orderId",
@@ -477,6 +479,7 @@ export async function deliverOrderRecoveryRefundEvent(
 
   let split: ReturnType<typeof recoveryRefundSplit>;
   let promo: RecoveryRefundPromo | undefined;
+  let promoSavepoint = false;
   try {
     // Order amounts that fail their tax-mode identity are refused before the
     // promo port changes anything.
@@ -626,6 +629,12 @@ export async function deliverOrderRecoveryRefundEvent(
           typeof orderPromoPartialRefundPort.recomputeAfterPartialRefund
         >
       >;
+      // legend-77vru: a refund held by an open hold must leave the promo as it
+      // was (the item is refunded later, by the replay): the recompute is
+      // undone with this savepoint, so the other items of the order do not see
+      // this one as processed.
+      await tx.execute(sql.raw(`SAVEPOINT ${HELD_SAVEPOINT}`));
+      promoSavepoint = true;
       try {
         recomputed =
           await orderPromoPartialRefundPort.recomputeAfterPartialRefund(
@@ -710,6 +719,8 @@ export async function deliverOrderRecoveryRefundEvent(
         await orderRoomIdr(tx, tenantId, order.id, { ignoreHolds: true }),
       );
       if (capWithoutHoldsIdr > capIdr) {
+        if (promoSavepoint)
+          await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${HELD_SAVEPOINT}`));
         await blocked(HELD_BLOCK, {
           wantedIdr: split.amountIdr,
           roomIdr: capIdr,
@@ -1356,11 +1367,18 @@ export async function replayHeldRecoveryRefunds(
   context: ScopedTenantContext,
   intentId: string,
   holdId: string,
-  now: Date,
 ): Promise<number> {
   const tenantId = context.tenant.tenantId;
+  // The database clock, moved past the last fact on the intent (the caller
+  // holds its row lock): the same fact time every other money writer uses.
+  const now = await lockIntentsForFact(
+    tx,
+    tenantId,
+    [intentId],
+    await readDbClock(tx),
+  );
   const candidates = await tx.execute(sql`
-    SELECT i.id::text AS id
+    SELECT i.id::text AS id, o.created_at AS order_created_at
       FROM order_issues i
       JOIN orders o ON o.tenant_id = i.tenant_id AND o.id = i.order_id
      WHERE i.tenant_id = ${tenantId}
@@ -1391,6 +1409,13 @@ export async function replayHeldRecoveryRefunds(
       .where(
         and(
           eq(auditLogs.tenantId, tenantId),
+          // Written after the order existed: bounds the scan to one order.
+          gte(
+            auditLogs.createdAt,
+            row.order_created_at instanceof Date
+              ? row.order_created_at
+              : new Date(String(row.order_created_at)),
+          ),
           sql`${auditLogs.event}->>'objectId' = ${issueId}`,
           sql`${auditLogs.event}->>'action' IN (${AUDIT_BLOCKED}, ${AUDIT_REFILE_BLOCKED})`,
           sql`${auditLogs.event}->'maskedChanges'->'after'->>'blockedReason' = ${HELD_BLOCK}`,

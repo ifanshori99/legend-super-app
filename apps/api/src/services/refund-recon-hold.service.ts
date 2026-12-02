@@ -1029,7 +1029,7 @@ export async function resolveRefundReconHold(
         // room as it is now (any resolution). Lazy import: import cycle.
         const { replayHeldRecoveryRefunds } =
           await import("./order-recovery-refund.ts");
-        await replayHeldRecoveryRefunds(tx, context, intent.id, holdId, now);
+        await replayHeldRecoveryRefunds(tx, context, intent.id, holdId);
         const [labels] = await tx
           .select({ reference: paymentLinks.reference, name: outlets.name })
           .from(paymentLinks)
