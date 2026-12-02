@@ -120,6 +120,7 @@ import {
   lockRapelInputsForRun,
 } from "./payroll-run-rapel-lock.ts";
 import { assertNoOverlappingRegularPayslips } from "./payroll-run-overlap.ts";
+import { assertNoDistributedServiceChargePool } from "./payroll-run-service-charge.ts";
 import { loadTaxYearPtkpStatuses } from "./payroll-ptkp-tax-year.ts";
 import {
   applyLockLoanDeductions,
@@ -436,6 +437,8 @@ export async function lockPayrollRunInTransaction(
   assertRunUnchanged(row, month);
 
   const run = toRun(row);
+  // legend-tz9hb: a distributed service charge pool is not in the slips yet.
+  await assertNoDistributedServiceChargePool(tx, context, runId);
   const at = isoDateTimeSchema.parse(now.toISOString());
   // Throws PAYROLL_RUN_INVALID_TRANSITION unless `approved`, and
   // PAYROLL_RUN_NOT_APPROVED without two distinct approvers, totals, snapshot.

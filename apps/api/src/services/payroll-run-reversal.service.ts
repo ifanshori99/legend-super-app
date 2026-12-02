@@ -64,6 +64,7 @@ import {
 import { HttpError } from "../lib/http-error.ts";
 import { openPayrollValue } from "../lib/payroll-sealed.ts";
 import { recordAudit } from "./core-audit.ts";
+import { restoreServiceChargePoolsOfRun } from "./payroll-run-service-charge.ts";
 import type { Tx } from "./hris-access.ts";
 import { assertPayrollTenantCan } from "./payroll-access.ts";
 import { emitPayrollEvent } from "./payroll-events.ts";
@@ -837,6 +838,8 @@ export async function decidePayrollRunReversalInTransaction(
   );
   await assertNoCompletedSettlementLoanImpact(tx, tenantId, run);
   await restoreLoanDeductions(tx, tenantId, run, now);
+  // legend-tz9hb: a pool distributed to this run goes back to approved, once.
+  await restoreServiceChargePoolsOfRun(tx, context, actor, payrollRunId, now);
   const { totals, reversal } = next;
   if (totals === null || reversal === null)
     throw new HttpError(

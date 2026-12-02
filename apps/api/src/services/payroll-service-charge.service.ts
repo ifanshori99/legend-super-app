@@ -598,6 +598,10 @@ export async function calculateServiceChargePoolAllocations(
  * deadlock. Once both rows are locked the run must be a regular run of the
  * legal entity that owns the pool's outlet, and its period must cover the
  * whole pool period; otherwise 409 and nothing moves.
+ * legend-tz9hb: this only records `payroll_run_id`. The pool money is not yet
+ * in any payslip or run total, so simulate and lock refuse a run that holds a
+ * distributed pool, and a reversal restores the pool to approved once (see
+ * payroll-run-service-charge.ts). Follow-up: wire the total into the slips.
  */
 export async function distributeServiceChargePoolToRun(
   context: ScopedTenantContext,
