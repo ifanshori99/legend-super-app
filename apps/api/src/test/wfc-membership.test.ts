@@ -28,6 +28,14 @@ import {
   type GatewayIntentRequest,
   type PaymentGatewayPort,
 } from "../services/payment-gateway.ts";
+import { eq } from "drizzle-orm";
+import { db } from "../db/index.ts";
+import { paymentIntents } from "../db/schema/payment.ts";
+import { withTenant } from "../db/tenant.ts";
+import {
+  createRefund,
+  refundableBalance,
+} from "../services/payment-admin.service.ts";
 import { confirmPayment } from "../services/payment.service.ts";
 import {
   bookWfcVisit,
@@ -154,7 +162,10 @@ const tomorrowAt = (time: string) => wibAt(wibDate(1), time);
 
 // ---- seeding ----------------------------------------------------------------
 
-async function seedActor(tenantId: string): Promise<string> {
+async function seedActor(
+  tenantId: string,
+  permissions: string[] = ["facility.config.manage", "facility.booth.operate"],
+): Promise<string> {
   const userId = randomUUID();
   const roleId = randomUUID();
   await owner.query(
@@ -168,7 +179,7 @@ async function seedActor(tenantId: string): Promise<string> {
       roleId,
       tenantId,
       `WFC ${roleId.slice(0, 8)}`,
-      JSON.stringify(["facility.config.manage", "facility.booth.operate"]),
+      JSON.stringify(permissions),
     ],
   );
   await owner.query(
@@ -532,6 +543,36 @@ const expirePassHold = (s: Shop, passId: string) =>
     [passId],
   );
 
+/** What the payment layer would still let a refund take from the code. */
+const capOf = (s: Shop, intentId: string) =>
+  withTenant(db, s.world.context, async (tx) => {
+    const [row] = await tx
+      .select()
+      .from(paymentIntents)
+      .where(eq(paymentIntents.id, intentId));
+    const balance = await refundableBalance(tx, row!);
+    return balance.cap - balance.reserved;
+  });
+
+const manualRefund = async (s: Shop, intentId: string, amountIdr: number) => {
+  const finance = await seedActor(s.world.tenantId, [
+    "payment.reconcile",
+    "payment.transaction.view",
+  ]);
+  const key = `wfc4-${randomUUID()}`;
+  return createRefund(
+    s.world.context,
+    finance,
+    {
+      idempotencyKey: key,
+      paymentIntentId: intentId,
+      amountIdr,
+      reason: "Uji refund manual pass bulanan",
+    } as never,
+    key,
+  );
+};
+
 // ---- product ----------------------------------------------------------------
 
 describe("monthly product", () => {
@@ -756,6 +797,26 @@ describe("buy and renew", () => {
         bookWfcVisit(other, pass.id, { startsAt: tomorrowAt("14:00") }),
       ),
     ).toMatchObject({ status: 404 });
+  });
+});
+
+// ---- staff never refund a pass by hand (W4 review P1) -----------------------
+
+describe("the refund guards", () => {
+  it("an active pass holds its money: createRefund refuses it, the cap is 0", async () => {
+    const s = await shop();
+    const { pass, scope, intentId } = await activePass(s);
+    expect(await capOf(s, intentId)).toBe(0n);
+    expect(await failure(manualRefund(s, intentId, PRICE))).toMatchObject({
+      status: 409,
+      code: "REFUND_WFC_PASS",
+    });
+    expect(
+      await q(s.world, "SELECT id FROM payment_refunds WHERE tenant_id = $1", [
+        s.world.tenantId,
+      ]),
+    ).toEqual([]);
+    expect((await getWfcMembership(scope, pass.id)).status).toBe("active");
   });
 });
 
