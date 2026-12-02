@@ -11,6 +11,7 @@
 //     SHA-256) opens nothing any more, its QR still does.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { tenantIdSchema, ulidToUuid, userIdSchema } from "@starter/shared/core";
 import {
@@ -19,6 +20,7 @@ import {
 } from "@starter/shared/core/server";
 import { db } from "../db/index.ts";
 import { withTenant } from "../db/tenant.ts";
+import { wfcSeatReservations } from "../db/schema/wfc-seat.ts";
 import { setStaffPin } from "../services/device-pin.service.ts";
 import {
   providerCutLeftIdr,
@@ -27,7 +29,14 @@ import {
 import { depositShareOfRefundIdr } from "../services/pos-deposit-refund.ts";
 import { recordProviderRefundInTx } from "../services/payment-provider-partial-refund.ts";
 import { createPosOverride } from "../services/staff-override.service.ts";
+import {
+  grantWfcCredit,
+  wfcCreditBalance,
+} from "../services/wfc-credit.service.ts";
+import { wfcBusinessDate } from "../services/wfc-settings.ts";
 import { agent, originHeader, signUp } from "./helpers.ts";
+import { seedMember } from "./member-loyalty-helpers.ts";
+import { turnIntoDepositOrder as turnIntoDepositOrderOf } from "./pos-dp-order-fixture.ts";
 import {
   PIN,
   TICKET_LIST_IDR,
@@ -441,6 +450,37 @@ async function payViaProviderAndProviderRefund(
   expect(recorded.status, "the provider refund was recorded").toBe("recorded");
 }
 
+/** legend-rblj8: a paid order partly paid by a DP (shared fixture). */
+const turnIntoDepositOrder = (
+  orderId: string,
+  depositIdr: number,
+  billIdr: number,
+) =>
+  turnIntoDepositOrderOf(
+    {
+      tenantId: world.tenant.tenantId,
+      legalEntityId: world.tenant.legalEntityId,
+      outletId: world.outletA,
+      userId: world.cashier.userId,
+      scope: () =>
+        establishScopedTenantContext(sessionContext(), { kind: "tenant" }),
+    },
+    orderId,
+    depositIdr,
+    billIdr,
+  );
+
+/** DP refund rows of the order: what went back through the original intent. */
+async function depositRefundedIdr(orderId: string): Promise<number> {
+  const { rows } = await asOwnerTenant(world.tenant.tenantId, (db) =>
+    db.query<{ total: string }>(
+      "SELECT coalesce(sum(amount_idr), 0)::text AS total FROM pos_deposit_refunds WHERE tenant_id = $1 AND order_id = $2",
+      [world.tenant.tenantId, ulidToUuid(orderId)],
+    ),
+  );
+  return Number(rows[0]!.total);
+}
+
 const ticketLineOf = async (bought: Bought) =>
   (await readOrder(bought.orderId)).items[0]!.id;
 
@@ -600,6 +640,16 @@ describe("F6a refund of a ticket line pays its full value", () => {
     expect(a.status, JSON.stringify(a.body)).toBeLessThan(300);
     expect(await statusOf(first)).toBe("refunded");
     expect(await refundedIdr(bill.orderId)).toBe(0);
+    // legend-rblj8: one rupiah above the second ticket's value is refused and
+    // pays nothing.
+    const over = await refund(
+      bill.orderId,
+      [bill.lines[1]],
+      TICKET_TOTAL_IDR + 1,
+    );
+    expect(over.status, JSON.stringify(over.body)).toBe(422);
+    expect(await statusOf(second)).toBe("issued");
+    expect(await refundedIdr(bill.orderId)).toBe(0);
     const b = await refund(bill.orderId, [bill.lines[1]], TICKET_TOTAL_IDR);
     expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
     expect(await statusOf(second)).toBe("refunded");
@@ -660,12 +710,6 @@ describe("F6a refund of a ticket line pays its full value", () => {
       depositShareIdr,
     });
     expect(floorIdr).toBe(58_000);
-    // What asking the ticket's value pays: cash cut to the room plus the
-    // deposit share. It meets the floor (the old floor, 30.000 + 40.000 =
-    // 70.000, was above it and refused the ticket for good).
-    expect(
-      Math.min(ticketLinesIdr - depositShareIdr, 30_000) + depositShareIdr,
-    ).toBe(floorIdr);
     // Never above the lines, and never above what can go out.
     expect(
       ticketRefundRoomIdr({
@@ -674,6 +718,126 @@ describe("F6a refund of a ticket line pays its full value", () => {
         depositShareIdr: 8_000,
       }),
     ).toBe(20_000);
+  });
+
+  it("F6A-19b a deposit order the provider also returned: typing the minimum the refusal states pays exactly that minimum, deposit left 0, and one rupiah less is refused (legend-rblj8)", async () => {
+    const depositIdr = 20_000;
+    const providerIdr = 30_000;
+    const bought = await paidTicket(world);
+    const line = await ticketLineOf(bought);
+    await turnIntoDepositOrder(bought.orderId, depositIdr, TICKET_TOTAL_IDR);
+    const cashIdr = TICKET_TOTAL_IDR - depositIdr;
+    await payViaProviderAndProviderRefund(bought.orderId, providerIdr, cashIdr);
+    const roomIdr = cashIdr - providerIdr;
+    // The ticket's net value is what the order still holds (cash room plus the
+    // whole deposit): the provider's money left the cash side, so the deposit
+    // is not shrunk by it.
+    const heldIdr = roomIdr + depositIdr;
+    expect(heldIdr).toBe(TICKET_TOTAL_IDR - providerIdr);
+    const refused = await refund(bought.orderId, [line], 1_000);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(errorCode(refused.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+    const stated = Number(
+      /Rp([\d.]+)\./
+        .exec(refused.body.error.message as string)![1]!
+        .replaceAll(".", ""),
+    );
+    expect(stated).toBe(heldIdr);
+    const short = await refund(bought.orderId, [line], stated - 1);
+    expect(short.status, JSON.stringify(short.body)).toBe(422);
+    expect(errorCode(short.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+    expect((await ticketState(world, bought.ticketId)).status).toBe("issued");
+    expect(await refundedIdr(bought.orderId)).toBe(0);
+    expect(await depositRefundedIdr(bought.orderId)).toBe(0);
+    const taken = await refund(bought.orderId, [line], stated);
+    expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
+    expect((await ticketState(world, bought.ticketId)).status).toBe("refunded");
+    expect(await refundedIdr(bought.orderId)).toBe(roomIdr);
+    // No deposit is left behind, and the guest got the whole bill back in all:
+    // the provider's part plus this refund, never more than was paid.
+    expect(await depositRefundedIdr(bought.orderId)).toBe(depositIdr);
+    expect(
+      providerIdr +
+        (await refundedIdr(bought.orderId)) +
+        (await depositRefundedIdr(bought.orderId)),
+    ).toBe(TICKET_TOTAL_IDR);
+  });
+
+  it("F6A-19c a deposit order with ticket and coffee, the provider returned the ticket's money: after the ticket is taken back the deposit comes back whole with the coffee, never more than paid (legend-5t35t)", async () => {
+    const depositIdr = 20_000;
+    const bill = await paidMixedOrder();
+    await linkTicket(bill.orderId, bill.ticketLine);
+    await turnIntoDepositOrder(bill.orderId, depositIdr, MIXED_TOTAL_IDR);
+    const cashIdr = MIXED_TOTAL_IDR - depositIdr;
+    await payViaProviderAndProviderRefund(
+      bill.orderId,
+      TICKET_TOTAL_IDR,
+      cashIdr,
+    );
+    const taken = await refund(
+      bill.orderId,
+      [bill.ticketLine],
+      TICKET_TOTAL_IDR,
+    );
+    expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
+    // The provider paid the ticket back: nothing in cash and no deposit.
+    expect(await refundedIdr(bill.orderId)).toBe(0);
+    expect(await depositRefundedIdr(bill.orderId)).toBe(0);
+    const food = await refund(bill.orderId, [bill.kopi], KOPI_TOTAL_IDR);
+    expect(food.status, JSON.stringify(food.body)).toBeLessThan(300);
+    const cash = await refundedIdr(bill.orderId);
+    const deposit = await depositRefundedIdr(bill.orderId);
+    expect(cash + deposit).toBe(KOPI_TOTAL_IDR);
+    expect(deposit).toBe(depositIdr);
+    expect(TICKET_TOTAL_IDR + cash + deposit).toBeLessThanOrEqual(
+      MIXED_TOTAL_IDR,
+    );
+  });
+
+  it("F6A-19d two tickets on a deposit order, the provider closed ticket A: ticket B's stated minimum is accepted when typed, one rupiah less is refused, and the guest never gets more than paid (legend-5t35t)", async () => {
+    const depositIdr = 20_000;
+    const bill = await paidTwoTicketOrder();
+    const first = await linkTicket(bill.orderId, bill.lines[0]);
+    const second = await linkTicket(bill.orderId, bill.lines[1]);
+    await turnIntoDepositOrder(bill.orderId, depositIdr, TWO_TICKETS_TOTAL_IDR);
+    await payViaProviderAndProviderRefund(
+      bill.orderId,
+      TICKET_TOTAL_IDR,
+      TWO_TICKETS_TOTAL_IDR - depositIdr,
+    );
+    // The provider's money closes ticket A: no cash and no deposit.
+    const a = await refund(bill.orderId, [bill.lines[0]], TICKET_TOTAL_IDR);
+    expect(a.status, JSON.stringify(a.body)).toBeLessThan(300);
+    expect(await statusOf(first)).toBe("refunded");
+    expect(await refundedIdr(bill.orderId)).toBe(0);
+    expect(await depositRefundedIdr(bill.orderId)).toBe(0);
+    // Ticket B: nothing of the provider's money is left to cut, so the floor
+    // and the share paid follow the same rule.
+    const refused = await refund(bill.orderId, [bill.lines[1]], 1_000);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(errorCode(refused.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+    const stated = Number(
+      /Rp([\d.]+)\./
+        .exec(refused.body.error.message as string)![1]!
+        .replaceAll(".", ""),
+    );
+    // Cash room 57.000 plus the whole deposit 20.000 is what the order holds.
+    expect(stated).toBe(TICKET_TOTAL_IDR);
+    const short = await refund(bill.orderId, [bill.lines[1]], stated - 1);
+    expect(short.status, JSON.stringify(short.body)).toBe(422);
+    expect(errorCode(short.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+    expect(await statusOf(second)).toBe("issued");
+    expect(await refundedIdr(bill.orderId)).toBe(0);
+    const b = await refund(bill.orderId, [bill.lines[1]], stated);
+    expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
+    expect(await statusOf(second)).toBe("refunded");
+    const cash = await refundedIdr(bill.orderId);
+    const deposit = await depositRefundedIdr(bill.orderId);
+    expect(cash + deposit).toBe(stated);
+    expect(deposit).toBe(depositIdr);
+    expect(TICKET_TOTAL_IDR + cash + deposit).toBeLessThanOrEqual(
+      TWO_TICKETS_TOTAL_IDR,
+    );
   });
 
   it("F6A-11 mixed bill: a refund that names the food never pays the ticket's money (422 TICKET_REFUND_OVER_LINES)", async () => {
@@ -957,5 +1121,154 @@ describe("F6a door PIN digest", () => {
       qrToken: fresh.qrToken,
     });
     expect(byQr.status, JSON.stringify(byQr.body)).toBe(200);
+  });
+});
+
+// ---- A ticket bill paid partly with WFC credit (legend-5t35t) -------------------
+
+describe("F6a a ticket bill paid partly with WFC credit", () => {
+  const CREDIT_IDR = 20_000;
+
+  /**
+   * Coffee (Rp25.000 + PBJT) and a ticket on one bill; the coffee is paid with
+   * the member's WFC credit, the rest in cash. The claim is seeded the way the
+   * W11 tests do (checked in, slot around the database clock) and granted by
+   * the real service.
+   */
+  async function creditAndTicketBill() {
+    const { tenantId, outletId } = {
+      tenantId: world.tenant.tenantId,
+      outletId: world.outletA,
+    };
+    await owner.query(
+      "UPDATE menu_items SET station_type = 'coffee_bar' WHERE id = $1",
+      [world.kopiId],
+    );
+    const member = await seedMember(tenantId);
+    const scope = establishScopedTenantContext(sessionContext(), {
+      kind: "tenant",
+    });
+    const claimId = randomUUID();
+    const date = await withTenant(db, scope, (tx) =>
+      wfcBusinessDate(tx, scope, outletId, new Date()),
+    );
+    await asOwnerTenant(tenantId, async (client) => {
+      await client.query("SET LOCAL session_replication_role = replica");
+      await client.query(
+        `INSERT INTO wfc_seat_reservations
+           (id, tenant_id, outlet_id, seat_id, product_id, customer_profile_id, kind, access,
+            business_date, slot, status, seat_fee_idr, credit_idr, price_idr, settings_version_id,
+            floor_per_hour_idr, paid_idr, refunded_idr, payment_link_id, payment_link_expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'seat_reservation', 'all_day', $7,
+                 tstzrange(clock_timestamp() - interval '30 minutes',
+                           clock_timestamp() + interval '30 minutes', '[)'),
+                 'checked_in', 100000, $8, $9, $10, 10000, $9, 0, $11, clock_timestamp() + interval '1 day')`,
+        [
+          claimId,
+          tenantId,
+          outletId,
+          randomUUID(),
+          randomUUID(),
+          member.id,
+          date,
+          CREDIT_IDR,
+          100_000 + CREDIT_IDR,
+          randomUUID(),
+          randomUUID(),
+        ],
+      );
+    });
+    await withTenant(db, scope, async (tx) => {
+      const [claim] = await tx
+        .select()
+        .from(wfcSeatReservations)
+        .where(eq(wfcSeatReservations.id, claimId));
+      await grantWfcCredit(tx, claim!);
+    });
+    const created = await post("", {
+      channel: "pos",
+      serviceType: "takeaway",
+      items: [
+        { menuItemId: world.kopiId, quantity: 1, modifierIds: [] },
+        { menuItemId: ticketItem, quantity: 1, modifierIds: [] },
+      ],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBeLessThan(300);
+    const orderId = (created.body.data as OrderView).id;
+    await asOwnerTenant(tenantId, (client) =>
+      client.query(
+        `UPDATE orders
+            SET customer_profile_id = $3, customer_attached_via = 'member_qr',
+                customer_attached_at = now()
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, ulidToUuid(orderId), member.id],
+      ),
+    );
+    let order = await readOrder(orderId);
+    if (order.status === "draft") {
+      const submitted = await post(`/${orderId}/submit`, {
+        expectedStatus: order.status,
+      });
+      expect(submitted.status, JSON.stringify(submitted.body)).toBe(200);
+      order = await readOrder(orderId);
+    }
+    const credit = await post(`/${orderId}/tenders`, {
+      method: "wfc_credit",
+      expectedStatus: order.status,
+    });
+    expect(credit.status, JSON.stringify(credit.body)).toBe(201);
+    order = await readOrder(orderId);
+    const cash = await post(`/${orderId}/tenders`, {
+      method: "cash",
+      receivedIdr: MIXED_TOTAL_IDR,
+      expectedStatus: order.status,
+    });
+    expect(cash.status, JSON.stringify(cash.body)).toBe(201);
+    order = await readOrder(orderId);
+    const done = await post(`/${orderId}/complete`, {
+      expectedStatus: order.status,
+    });
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    const lineOf = (menuItemId: string) =>
+      order.items.find((item) => item.menuItemId === menuItemId)!.id;
+    const balance = () =>
+      withTenant(db, scope, (tx) => wfcCreditBalance(tx, tenantId, claimId));
+    return {
+      orderId,
+      kopi: lineOf(world.kopiId),
+      ticketLine: lineOf(ticketItem),
+      balance,
+    };
+  }
+
+  it("F6A-40 the ticket is taken back in full from the cash, the coffee's credit is never paid back, and no more than the cash goes out", async () => {
+    const bill = await creditAndTicketBill();
+    const ticket = await linkTicket(bill.orderId, bill.ticketLine);
+    const cashIdr = MIXED_TOTAL_IDR - CREDIT_IDR;
+    expect(await bill.balance()).toBe(0);
+    // The ticket's full value comes out of the cash tender.
+    const taken = await refund(
+      bill.orderId,
+      [bill.ticketLine],
+      TICKET_TOTAL_IDR,
+    );
+    expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
+    expect(await statusOf(ticket)).toBe("refunded");
+    expect(await refundedIdr(bill.orderId)).toBe(TICKET_TOTAL_IDR);
+    // The coffee holds 27.500, of which 20.000 was credit: only the 7.500 of
+    // cash left may go back, and asking the whole line is refused (409).
+    const whole = await refund(bill.orderId, [bill.kopi], KOPI_TOTAL_IDR);
+    expect(whole.status, JSON.stringify(whole.body)).toBe(409);
+    expect(errorCode(whole.body)).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(await refundedIdr(bill.orderId)).toBe(TICKET_TOTAL_IDR);
+    const rest = await refund(
+      bill.orderId,
+      [bill.kopi],
+      cashIdr - TICKET_TOTAL_IDR,
+    );
+    expect(rest.status, JSON.stringify(rest.body)).toBeLessThan(300);
+    // Never more than the cash the guest paid, and the credit stays spent.
+    expect(await refundedIdr(bill.orderId)).toBe(cashIdr);
+    expect(await bill.balance()).toBe(0);
   });
 });

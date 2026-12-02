@@ -18,7 +18,7 @@
 //   all of the balance and only from the slot's end;
 // - order.paid carries the credit as its own bucket, and the credit earns no
 //   points.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Express } from "express";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -39,6 +39,7 @@ import {
   postingRuleAmountKeys,
   resolvePostingRule,
 } from "@starter/shared/accounting";
+import { eventEnvelopeSchema } from "@starter/shared/events";
 import { orderPaidPayloadSchema, type PosReceipt } from "@starter/shared/pos";
 import { eq } from "drizzle-orm";
 import { createApp } from "../app.ts";
@@ -53,8 +54,11 @@ import { DEVICE_TOKEN_HEADER } from "@starter/shared/platform";
 import { signDeviceToken } from "../lib/device-token.ts";
 import { orderGivenOf } from "../services/order-given.ts";
 import { manualRefundAmountIdr } from "../services/order-issue-manual-refund.ts";
+import { deliverAutoJournalEvent } from "../services/accounting-auto-journal-consumer.ts";
+import { orderPromoPort } from "../services/order-promo.ts";
 import { refundPosOrder } from "../services/pos-order-corrections.ts";
 import {
+  setPosOrderPromoPort,
   setPosReceiptPort,
   type PosReceiptPort,
 } from "../services/pos-order-ports.ts";
@@ -71,6 +75,12 @@ import {
 } from "../services/wfc-credit.service.ts";
 import { wfcBusinessDate } from "../services/wfc-settings.ts";
 import { registerTestDevice } from "./device-seed.ts";
+import {
+  enableAccounting,
+  payViaProviderAndProviderRefund,
+  turnIntoDepositOrder,
+  type DepositFixtureTenant,
+} from "./pos-dp-order-fixture.ts";
 import { agent, originHeader, signUp, verifySessionMfa } from "./helpers.ts";
 import {
   createIsolatedTenant,
@@ -1051,6 +1061,7 @@ async function refundBy(
   order: CreatedOrder,
   amountIdr: number,
   key: string = randomUUID(),
+  items?: { itemId: string; quantity: number }[],
 ) {
   const boss = await supervisorForRefunds();
   const { override } = await createPosOverride(
@@ -1087,6 +1098,7 @@ async function refundBy(
     {
       idempotencyKey: key,
       amountIdr,
+      ...(items ? { items } : {}),
       reason: "customer_cancelled",
       reasonNote: "Refund atas penjualan berkredit",
       approvedBy: boss.userId,
@@ -1515,5 +1527,357 @@ describe("order.paid and the journal", () => {
         side: "credit",
         amount: "refundWfcCreditIdr",
       });
+  });
+});
+
+// ---- legend-5t35t: a credit sale refunded together with other money ------------
+//
+// The credit is never paid back as money (zmtrl.22). These tests put the credit
+// next to the other things a bill can hold (a DP, a promo, money the provider
+// already returned) and post the real events to the books. Whatever the mix, the
+// guest never gets more than the non-credit money paid in, and the credit
+// stays spent.
+
+const PROMO_CODE = `WFC${randomUUID().replaceAll("-", "").slice(0, 8).toUpperCase()}`;
+
+function deviceHeaders() {
+  return {
+    [DEVICE_TOKEN_HEADER]: signDeviceToken({
+      version: 1,
+      issuedAt: Math.floor(Date.now() / 1000),
+      tenantId: world.tenant.tenantId,
+      brandId: null,
+      deviceId: DEVICE_ID,
+    }),
+  };
+}
+
+const depositTenant = (): DepositFixtureTenant => ({
+  tenantId: world.tenant.tenantId,
+  legalEntityId: world.tenant.legalEntityId,
+  outletId: world.tenant.outletId,
+  userId: world.cashierId,
+  scope: scopedContext,
+});
+
+const sha = (value: string) =>
+  createHash("sha256").update(value, "utf8").digest("hex");
+
+async function seedPromo(kopiId: string) {
+  await asTenant(world.tenant.tenantId, (pg) =>
+    pg.query(
+      `INSERT INTO promotions
+         (id, tenant_id, name, description, status, code_hash, voucher_required, starts_at, ends_at,
+          conditions, benefit, stack_group, stackable, priority, quota_total, quota_per_customer,
+          budget_idr)
+       VALUES ($1, $2, 'Promo kredit WFC', '', 'active', $3, true, now() - interval '1 hour', NULL,
+               $4, $5, $6, true, 0, NULL, NULL, 1000000)`,
+      [
+        randomUUID(),
+        world.tenant.tenantId,
+        sha(PROMO_CODE),
+        JSON.stringify([
+          { kind: "item_quantity", menuItemIds: [kopiId], minQuantity: 1 },
+        ]),
+        JSON.stringify({ kind: "nominal_off", amountIdr: 20_000 }),
+        `g${randomUUID().slice(0, 8)}`,
+      ],
+    ),
+  );
+}
+
+type MixedSale = {
+  claim: string;
+  order: CreatedOrder;
+  totalIdr: number;
+  creditIdr: number;
+  cashIdr: number;
+  depositIdr: number;
+};
+
+/**
+ * A real completed sale of two coffees paid with credit, an optional DP and
+ * the rest in cash; with `promo` Rp20.000 off by a promotion code.
+ */
+async function mixedSale(options: {
+  creditIdr: number;
+  depositIdr?: number;
+  promo?: boolean;
+}): Promise<MixedSale> {
+  const member = await seedMember(world.tenant.tenantId);
+  const claim = await seedClaim(member, { creditIdr: options.creditIdr });
+  const order = await newOrder(member, [[world.kopi, 2]]);
+  const depositIdr = options.depositIdr ?? 0;
+  if (depositIdr > 0)
+    await turnIntoDepositOrder(depositTenant(), order.id, depositIdr);
+  const base = `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}`;
+  if (options.promo) {
+    const promo = await world.client
+      .post(`${base}/discounts`)
+      .set(world.headers)
+      .set(originHeader)
+      .set(deviceHeaders())
+      .send({
+        idempotencyKey: randomUUID(),
+        source: "promo",
+        kind: "amount",
+        promoCode: PROMO_CODE,
+        reason: "promo_engine",
+      });
+    expect(promo.status, JSON.stringify(promo.body)).toBeLessThan(300);
+  }
+  const read = await world.client
+    .get(base)
+    .set(world.headers)
+    .set(originHeader);
+  expect(read.status, JSON.stringify(read.body)).toBe(200);
+  const totalIdr = read.body.data.totalIdr as number;
+  const paidWithCredit = await credit(order);
+  expect(paidWithCredit.status, JSON.stringify(paidWithCredit.body)).toBe(201);
+  const creditTender = (await tenderRows(order)).find(
+    (row) => row.method === "wfc_credit",
+  )!;
+  const creditIdr = Number(creditTender.amount);
+  const cashIdr = totalIdr - depositIdr - creditIdr;
+  const cash = await world.client
+    .post(`${base}/tenders`)
+    .set(world.headers)
+    .set(originHeader)
+    .set(deviceHeaders())
+    .send({
+      idempotencyKey: randomUUID(),
+      expectedStatus: paidWithCredit.body.data.order.status as string,
+      method: "cash",
+      receivedIdr: cashIdr + 10_000,
+    });
+  expect(cash.status, JSON.stringify(cash.body)).toBe(201);
+  const completed = await world.client
+    .post(`${base}/complete`)
+    .set(world.headers)
+    .set(originHeader)
+    .send({
+      idempotencyKey: randomUUID(),
+      expectedStatus: cash.body.data.order.status as string,
+    });
+  expect(completed.status, JSON.stringify(completed.body)).toBe(200);
+  return { claim, order, totalIdr, creditIdr, cashIdr, depositIdr };
+}
+
+/** The coffee line of the order, refunded by quantity (a DP refund names items). */
+const coffeeLines = async (order: CreatedOrder, quantity = 1) => [
+  {
+    itemId: uuidToUlid(
+      (
+        await asTenant(world.tenant.tenantId, (pg) =>
+          pg.query<{ id: string }>(
+            "SELECT id FROM order_items WHERE tenant_id = $1 AND order_id = $2",
+            [world.tenant.tenantId, ulidToUuid(order.id)],
+          ),
+        )
+      ).rows[0]!.id,
+    ),
+    quantity,
+  },
+];
+
+const refundedMoney = async (order: CreatedOrder) =>
+  (
+    await asTenant(world.tenant.tenantId, (pg) =>
+      pg.query<{ cash: string; dp: string }>(
+        `SELECT
+           (SELECT coalesce(sum(amount_idr), 0) FROM pos_order_refunds
+             WHERE tenant_id = $1 AND order_id = $2)::text AS cash,
+           (SELECT coalesce(sum(amount_idr), 0) FROM pos_deposit_refunds
+             WHERE tenant_id = $1 AND order_id = $2)::text AS dp`,
+        [world.tenant.tenantId, ulidToUuid(order.id)],
+      ),
+    )
+  ).rows.map((row) => ({ cash: Number(row.cash), dp: Number(row.dp) }))[0]!;
+
+/** Journal lines of an entry, summed per account role. */
+async function journalByRole(entryId: string) {
+  const { rows } = await owner.query<{
+    role: string;
+    debit: string;
+    credit: string;
+  }>(
+    `SELECT m.role, sum(l.debit_idr)::text AS debit, sum(l.credit_idr)::text AS credit
+       FROM journal_lines l
+       JOIN account_mappings m ON m.tenant_id = l.tenant_id AND m.account_id = l.account_id
+      WHERE l.tenant_id = $1 AND l.entry_id = $2
+      GROUP BY m.role`,
+    [world.tenant.tenantId, entryId],
+  );
+  return Object.fromEntries(
+    rows.map((row) => [
+      row.role,
+      { debit: Number(row.debit), credit: Number(row.credit) },
+    ]),
+  ) as Record<string, { debit: number; credit: number }>;
+}
+
+/** Posts the real outbox events of the order, oldest first, to the books. */
+async function postOrderEvents(order: CreatedOrder, names: string[]) {
+  const { rows } = await owner.query<{ event: unknown }>(
+    `SELECT event FROM domain_event_outbox
+      WHERE tenant_id = $1 AND event->>'name' = ANY($2)
+        AND event->'payload'->>'orderId' = $3
+      ORDER BY (event->>'occurredAt')::timestamptz, event->>'name'`,
+    [world.tenant.tenantId, names, order.id],
+  );
+  const entries: { name: string; entryId: string }[] = [];
+  for (const row of rows) {
+    const event = eventEnvelopeSchema.parse(row.event);
+    const result = await withTenant(db, scopedContext(), (tx) =>
+      deliverAutoJournalEvent(scopedContext(), event, tx, new Date()),
+    );
+    expect(result.status, JSON.stringify(result)).toBe("posted");
+    if (result.status === "posted")
+      entries.push({ name: event.name, entryId: result.journalEntryId });
+  }
+  return entries;
+}
+
+describe("legend-5t35t refund of a credit sale with other money on the bill", () => {
+  beforeAll(async () => {
+    await enableAccounting(depositTenant());
+    setPosOrderPromoPort(orderPromoPort);
+    await seedPromo(world.kopi);
+  });
+  afterAll(() => setPosOrderPromoPort(null));
+
+  it("a DP and credit: the guest gets the cash and the DP back, never the credit", async () => {
+    const sale = await mixedSale({ creditIdr: 20_000, depositIdr: 10_000 });
+    expect(sale.totalIdr).toBe(55_000);
+    expect([sale.creditIdr, sale.cashIdr]).toEqual([20_000, 25_000]);
+    const lines = await coffeeLines(sale.order, 2);
+    const outcome = await refundBy(sale.order, 35_001, randomUUID(), lines);
+    expect(outcome.refund).toBeNull();
+    expect(outcome.error?.status).toBeGreaterThanOrEqual(400);
+    expect(await refundedMoney(sale.order)).toEqual({ cash: 0, dp: 0 });
+    const whole = await refundBy(sale.order, 35_000, randomUUID(), lines);
+    expect(whole.error, JSON.stringify(whole.error)).toBeNull();
+    // Cash 25.000 from the tender, 10.000 through the DP's original intent.
+    expect(await refundedMoney(sale.order)).toEqual({
+      cash: 25_000,
+      dp: 10_000,
+    });
+    expect(await balance(sale.claim)).toBe(0);
+    const more = await refundBy(sale.order, 1, randomUUID(), lines);
+    expect(more.refund).toBeNull();
+    expect(more.error?.status).toBeGreaterThanOrEqual(400);
+    expect(await refundedMoney(sale.order)).toEqual({
+      cash: 25_000,
+      dp: 10_000,
+    });
+    const [refundEvent] = await refundEvents(sale.order);
+    expect(refundEvent).toMatchObject({
+      refundCashIdr: 25_000,
+      refundWfcCreditIdr: 0,
+    });
+  });
+
+  it("a promo and credit: the refund never pays more than the cash paid, and the credit stays spent", async () => {
+    const sale = await mixedSale({ creditIdr: 20_000, promo: true });
+    // 2 coffees 50.000 - promo 20.000 + PBJT 10% = 33.000; 20.000 credit, 13.000 cash.
+    expect([sale.totalIdr, sale.creditIdr, sale.cashIdr]).toEqual([
+      33_000, 20_000, 13_000,
+    ]);
+    const over = await refundBy(sale.order, 13_001);
+    expect(over.refund).toBeNull();
+    expect(over.error?.status).toBeGreaterThanOrEqual(400);
+    expect(await refundedMoney(sale.order)).toEqual({ cash: 0, dp: 0 });
+    const outcome = await refundBy(sale.order, 13_000);
+    const refunded = await refundedMoney(sale.order);
+    // Whatever the promo rule answers, no more than the cash goes out.
+    expect(refunded.cash).toBeLessThanOrEqual(13_000);
+    expect(refunded.dp).toBe(0);
+    if (outcome.error === null) expect(refunded.cash).toBe(13_000);
+    expect(await balance(sale.claim)).toBe(0);
+    const again = await refundBy(sale.order, 13_000);
+    expect(again.refund).toBeNull();
+    expect((await refundedMoney(sale.order)).cash).toBeLessThanOrEqual(13_000);
+  });
+
+  it("money the provider already returned is not the credit: a different 409/422 code, and the credit cap still holds", async () => {
+    const sale = await mixedSale({ creditIdr: 35_000 });
+    expect([sale.creditIdr, sale.cashIdr]).toEqual([35_000, 20_000]);
+    await payViaProviderAndProviderRefund(
+      depositTenant(),
+      sale.order.id,
+      15_000,
+      sale.cashIdr,
+    );
+    // 5.000 of the QRIS is left. Above it the answer is "no more to refund",
+    // not "the credit cannot be refunded".
+    const over = await refundBy(sale.order, 5_001);
+    expect(over.refund).toBeNull();
+    expect(over.error?.code).toBe("REFUND_EXCEEDS_PAID");
+    expect(over.error?.code).not.toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(await refundedMoney(sale.order)).toEqual({ cash: 0, dp: 0 });
+    // Above everything the cash tender took in, the credit is the reason.
+    const beyond = await refundBy(sale.order, 20_001);
+    expect(beyond.refund).toBeNull();
+    expect(beyond.error?.code).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    const ok = await refundBy(sale.order, 5_000);
+    expect(ok.error, JSON.stringify(ok.error)).toBeNull();
+    expect((await refundedMoney(sale.order)).cash).toBe(5_000);
+    const none = await refundBy(sale.order, 1);
+    expect(none.error?.code).toBe("REFUND_EXCEEDS_PAID");
+    expect(await balance(sale.claim)).toBe(0);
+  });
+
+  it("the provider returned all the cash: nothing more goes out and the answer is not the credit's", async () => {
+    const sale = await mixedSale({ creditIdr: 35_000 });
+    await payViaProviderAndProviderRefund(
+      depositTenant(),
+      sale.order.id,
+      sale.cashIdr,
+      sale.cashIdr,
+    );
+    const outcome = await refundBy(sale.order, 1);
+    expect(outcome.refund).toBeNull();
+    expect(outcome.error?.code).toBe("REFUND_EXCEEDS_PAID");
+    expect(await refundedMoney(sale.order)).toEqual({ cash: 0, dp: 0 });
+  });
+
+  it("posts the sale and its cash refund to the books: balanced, the credit leg is not paid back", async () => {
+    const sale = await mixedSale({ creditIdr: 35_000 });
+    const refunded = await refundBy(sale.order, 20_000);
+    expect(refunded.error, JSON.stringify(refunded.error)).toBeNull();
+    const posted = await postOrderEvents(sale.order, [
+      "order.paid",
+      "order.refunded",
+    ]);
+    expect(posted.map((entry) => entry.name)).toEqual([
+      "order.paid",
+      "order.refunded",
+    ]);
+    const total = (lines: Awaited<ReturnType<typeof journalByRole>>) =>
+      Object.values(lines).reduce(
+        (sum, line) => ({
+          debit: sum.debit + line.debit,
+          credit: sum.credit + line.credit,
+        }),
+        { debit: 0, credit: 0 },
+      );
+    const paidLines = await journalByRole(posted[0]!.entryId);
+    const refundLines = await journalByRole(posted[1]!.entryId);
+    for (const lines of [paidLines, refundLines])
+      expect(total(lines).debit).toBe(total(lines).credit);
+    // The sale: the credit is a debit of customer_deposit, the cash of the till.
+    expect(paidLines.customer_deposit?.debit).toBe(35_000);
+    expect(paidLines.cash_on_hand?.debit).toBe(20_000);
+    // The refund pays 20.000 cash out and gives no credit back.
+    expect(refundLines.cash_on_hand?.credit).toBe(20_000);
+    expect(refundLines.customer_deposit?.credit ?? 0).toBe(0);
+    // Net of both: the credit is spent, the cash is back with the guest.
+    const net = (role: string) =>
+      (paidLines[role]?.debit ?? 0) -
+      (paidLines[role]?.credit ?? 0) +
+      (refundLines[role]?.debit ?? 0) -
+      (refundLines[role]?.credit ?? 0);
+    expect(net("customer_deposit")).toBe(35_000);
+    expect(net("cash_on_hand")).toBe(0);
   });
 });

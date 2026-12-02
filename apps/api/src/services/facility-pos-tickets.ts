@@ -593,10 +593,12 @@ export function providerCutLeftIdr(input: {
 /**
  * legend-zt3hm: what a refund that takes the ticket lines back must pay at
  * least. `ticketLinesIdr` is what the lines still hold net of the provider
- * cut; the cash room (`roomIdr`) plus the deposit share that the refund of
- * that value returns (never the whole deposit left, it comes back in
- * proportion) bound it, so the ticket can always be taken back by asking
- * its value.
+ * cut; the cash room (`roomIdr`) plus the deposit share of those lines
+ * (`depositShareIdr`, in proportion, never the whole deposit left) bound it.
+ *
+ * legend-rblj8: on the cut path the refund returns exactly this deposit share
+ * (it is keyed to the lines' value, not to the amount typed), so the stated
+ * minimum is an amount that pays the minimum when asked.
  */
 export function ticketRefundRoomIdr(input: {
   ticketLinesIdr: number;
