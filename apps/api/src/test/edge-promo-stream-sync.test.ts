@@ -74,7 +74,7 @@ const foreignPromoId = randomUUID();
 const foreignVoucherId = randomUUID();
 const itemId = randomUUID();
 const before = "2026-11-01T00:00:00.000Z";
-const after = "2026-12-01T00:00:00.000Z";
+const after = "2099-12-01T00:00:00.000Z";
 const owner = new Pool({
   connectionString: process.env.STARTER_TEST_DATABASE_URL,
   max: 3,
