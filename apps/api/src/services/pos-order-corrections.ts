@@ -1396,9 +1396,13 @@ export async function refundPosOrder(
       // left is cut to it (as the promo payout is capped to what is due);
       // nothing left is refused. Q25 is per item: a refund that names items is
       // also bound by what each named line still holds.
+      // F6a: money that already went back through the provider cuts the same
+      // way when the refund returns a ticket line, so the ticket can still be
+      // taken back for what is left (nothing left: a Rp0 return of the ticket).
+      const ticketReturned = tickets.refundedItemIds.length > 0;
       if (
         !promoApplication &&
-        recoveryGivenIdr > 0 &&
+        (recoveryGivenIdr > 0 || (providerOutIdr > 0 && ticketReturned)) &&
         payout + depositRefundIdr > 0
       ) {
         const askedIdr = payout + depositRefundIdr;
@@ -1426,7 +1430,7 @@ export async function refundPosOrder(
         }
         capCutIdr = askedIdr - payout - depositRefundIdr;
         if (payout <= 0) {
-          if (depositRefundIdr <= 0)
+          if (depositRefundIdr <= 0 && !ticketReturned)
             throw new HttpError(
               422,
               "REFUND_NOTHING_DUE",
@@ -1475,7 +1479,15 @@ export async function refundPosOrder(
           );
         assertPosTicketRefundAmount({
           returnIdr: totalReturnIdr,
-          ticketRoomIdr: roomOfLines(tickets.refundedItemIds),
+          // Money that already went back through the provider (or as a voucher
+          // or recovery refund) is gone: the ticket is then paid back only what
+          // is really left (cash room plus the deposit still to return), so a
+          // ticket whose money already left can still be taken back.
+          ticketRoomIdr: Math.min(
+            roomOfLines(tickets.refundedItemIds),
+            roomIdr +
+              Math.max(0, Number(order.depositAppliedIdr) - depositRefunded),
+          ),
           namedRoomIdr: roomOfLines([...refundedNow.keys()]),
         });
       }

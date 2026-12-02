@@ -10,11 +10,17 @@
 //   - the door PIN is stored as an HMAC; a PIN digest of the old kind (plain
 //     SHA-256) opens nothing any more, its QR still does.
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { tenantIdSchema, ulidToUuid, userIdSchema } from "@starter/shared/core";
-import { establishTenantContext } from "@starter/shared/core/server";
+import {
+  establishScopedTenantContext,
+  establishTenantContext,
+} from "@starter/shared/core/server";
+import { db } from "../db/index.ts";
+import { withTenant } from "../db/tenant.ts";
 import { setStaffPin } from "../services/device-pin.service.ts";
+import { recordProviderRefundInTx } from "../services/payment-provider-partial-refund.ts";
 import { createPosOverride } from "../services/staff-override.service.ts";
 import { agent, originHeader, signUp } from "./helpers.ts";
 import {
@@ -302,6 +308,91 @@ async function statusOf(ticketUuid: string): Promise<string> {
   return rows[0]!.status;
 }
 
+/**
+ * The ticket bill was paid through the provider (a captured QRIS tender on a
+ * paid intent) and the provider then returned `providerRefundIdr` on its own.
+ */
+async function payViaProviderAndProviderRefund(
+  orderId: string,
+  providerRefundIdr: number,
+): Promise<void> {
+  const { tenantId } = world.tenant;
+  const orderUuid = ulidToUuid(orderId);
+  const linkId = randomUUID();
+  const intentId = randomUUID();
+  const providerRef = `EV-${randomBytes(6).toString("hex")}`;
+  await asOwnerTenant(tenantId, async (client) => {
+    // The sale is final: its tender is immutable (POS-04). The test rewrites
+    // it as a provider tender the way the provider-paid sale would have been.
+    await client.query("SET LOCAL session_replication_role = replica");
+    await client.query(
+      `INSERT INTO payment_links
+         (id, tenant_id, outlet_id, token_hash, reference, subtotal_idr, total_idr, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, 'f6a-test')`,
+      [
+        linkId,
+        tenantId,
+        world.outletA,
+        randomUUID().replaceAll("-", "").padEnd(64, "0"),
+        `F6A-${linkId.slice(0, 8)}`,
+        TICKET_TOTAL_IDR,
+      ],
+    );
+    await client.query(
+      `INSERT INTO payment_intents
+         (id, tenant_id, outlet_id, payment_link_id, method, provider,
+          amount_idr, idempotency_key, status, instructions, expires_at, paid_at, provider_ref)
+       VALUES ($1, $2, $3, $4, 'qris', 'doit', $5, $6, 'paid',
+               '{"method":"qris","qrPayload":"00020101021226TEST","issuer":null}',
+               now() + interval '1 hour', now(), $7)`,
+      [
+        intentId,
+        tenantId,
+        world.outletA,
+        linkId,
+        TICKET_TOTAL_IDR,
+        `f6a-${intentId}`,
+        providerRef,
+      ],
+    );
+    await client.query(
+      `INSERT INTO payment_evidence
+         (tenant_id, outlet_id, payment_intent_id, provider, provider_ref, method,
+          source, amount_idr, received_at)
+       VALUES ($1, $2, $3, 'doit', $4, 'qris', 'verified_webhook', $5, now())`,
+      [tenantId, world.outletA, intentId, providerRef, TICKET_TOTAL_IDR],
+    );
+    await client.query(
+      `UPDATE pos_order_tenders
+          SET method = 'qris', provider = 'doit', received_idr = NULL,
+              change_idr = NULL, payment_intent_id = $3
+        WHERE tenant_id = $1 AND order_id = $2 AND status = 'captured'`,
+      [tenantId, orderUuid, intentId],
+    );
+  });
+  const context = establishScopedTenantContext(sessionContext(), {
+    kind: "tenant",
+  });
+  const recorded = await withTenant(db, context, (tx) =>
+    recordProviderRefundInTx(
+      tx,
+      context,
+      {
+        provider: "doit",
+        providerRefundId: `rf_${randomUUID().slice(0, 12)}`,
+        refundIdKind: "provider",
+        providerPaymentRef: providerRef,
+        amountIdr: providerRefundIdr,
+        source: "payment_webhook",
+        expectedIntentId: intentId,
+        force: true,
+      },
+      new Date(),
+    ),
+  );
+  expect(recorded.status, "the provider refund was recorded").toBe("recorded");
+}
+
 const ticketLineOf = async (bought: Bought) =>
   (await readOrder(bought.orderId)).items[0]!.id;
 
@@ -376,19 +467,54 @@ describe("F6a refund and void after the session started", () => {
 // ---- Full value of the line, and mixed bills ------------------------------------------
 
 describe("F6a refund of a ticket line pays its full value", () => {
-  it("F6A-10 Rp1 and one rupiah short are refused (422 TICKET_REFUND_FULL_LINE_REQUIRED): the ticket stays issued and nothing is paid", async () => {
+  it("F6A-10 Rp0, Rp1 and one rupiah short are refused (422 TICKET_REFUND_FULL_LINE_REQUIRED): the ticket stays issued and nothing is paid", async () => {
     const bought = await paidTicket(world);
     const line = await ticketLineOf(bought);
-    for (const amountIdr of [1, TICKET_TOTAL_IDR - 1]) {
+    for (const amountIdr of [0, 1, TICKET_TOTAL_IDR - 1]) {
       const refused = await refund(bought.orderId, [line], amountIdr);
       expect(refused.status, JSON.stringify(refused.body)).toBe(422);
-      expect(errorCode(refused.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+      // Rp0 never reaches the ticket rule: the request validator refuses it.
+      expect(errorCode(refused.body)).toBe(
+        amountIdr === 0
+          ? "VALIDATION_ERROR"
+          : "TICKET_REFUND_FULL_LINE_REQUIRED",
+      );
       expect((await ticketState(world, bought.ticketId)).status).toBe("issued");
       expect(await refundedIdr(bought.orderId)).toBe(0);
     }
     const full = await refund(bought.orderId, [line], TICKET_TOTAL_IDR);
     expect(full.status, JSON.stringify(full.body)).toBeLessThan(300);
     expect((await ticketState(world, bought.ticketId)).status).toBe("refunded");
+  });
+
+  it("F6A-14 the provider already returned the whole payment: the ticket is still taken back and no cash is paid", async () => {
+    const bought = await paidTicket(world);
+    const line = await ticketLineOf(bought);
+    await payViaProviderAndProviderRefund(bought.orderId, TICKET_TOTAL_IDR);
+    // Rp0 is refused by the request validator, so the cashier asks for the
+    // ticket's price: it is cut to what is left (nothing).
+    const taken = await refund(bought.orderId, [line], TICKET_TOTAL_IDR);
+    expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
+    expect((await ticketState(world, bought.ticketId)).status).toBe("refunded");
+    expect(await refundedIdr(bought.orderId)).toBe(0);
+  });
+
+  it("F6A-15 the provider returned part of the payment: the ticket is taken back for what is left, no less and no more", async () => {
+    const bought = await paidTicket(world);
+    const line = await ticketLineOf(bought);
+    const providerIdr = 30_000;
+    const leftIdr = TICKET_TOTAL_IDR - providerIdr;
+    await payViaProviderAndProviderRefund(bought.orderId, providerIdr);
+    const short = await refund(bought.orderId, [line], leftIdr - 1);
+    expect(short.status, JSON.stringify(short.body)).toBe(422);
+    expect(errorCode(short.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+    expect((await ticketState(world, bought.ticketId)).status).toBe("issued");
+    expect(await refundedIdr(bought.orderId)).toBe(0);
+    // Asking for the whole ticket price is cut to what is left: never more.
+    const taken = await refund(bought.orderId, [line], TICKET_TOTAL_IDR);
+    expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
+    expect((await ticketState(world, bought.ticketId)).status).toBe("refunded");
+    expect(await refundedIdr(bought.orderId)).toBe(leftIdr);
   });
 
   it("F6A-11 mixed bill: a refund that names the food never pays the ticket's money (422 TICKET_REFUND_OVER_LINES)", async () => {
