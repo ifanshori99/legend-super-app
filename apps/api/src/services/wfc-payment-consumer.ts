@@ -6,7 +6,8 @@
 //   issued, `paid_idr` = price) only while it is `pending_payment`, the code
 //   was paid before the hold ran out (the provider's payment time, not the
 //   delivery time), the slot has not ended, the link was never cancelled and
-//   paid in full, and sales are still on. The database guard proves the link.
+//   paid in full, the provider refunded nothing on any code of the link (W3
+//   review P1), and sales are still on. The database guard proves the link.
 // - Late (most restrictive, W1 re-review): anything else never issues a seat.
 //   A pending claim is cancelled and its link closed; the money of a cancelled
 //   claim is recorded (`paid_idr`, when the link is paid in full) and refunded
@@ -44,6 +45,7 @@ import { recordAudit } from "./core-audit.ts";
 import { auditFacility, pgErrorCode, type Tx } from "./facility-shared.ts";
 import { idempotentPaymentAdminWrite } from "./payment-admin-idempotency.ts";
 import { refundableBalance } from "./payment-admin.service.ts";
+import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-foreign-sql.ts";
 import { openRefundChainSafely } from "./payment-refund.service.ts";
 import { appendPaymentEvent } from "./payment-support.ts";
 import { cancelPaymentLinkInTx } from "./payment.service.ts";
@@ -323,14 +325,34 @@ export async function cancelPending(
   return row;
 }
 
+/**
+ * Money the provider refunded on its own on any code of the link (W3 review
+ * P1): a link the provider already gave money back on never issues a seat.
+ */
+async function linkProviderRefundedIdr(
+  tx: Tx,
+  context: ScopedTenantContext,
+  linkId: string,
+): Promise<bigint> {
+  const result = await tx.execute(sql`
+    SELECT coalesce(sum(${providerRefundedForeignIdrSql(sql`i.tenant_id`, sql`i.id`)}), 0)::text AS total
+      FROM payment_intents i
+     WHERE i.tenant_id = ${context.tenant.tenantId}
+       AND i.payment_link_id = ${linkId}::uuid
+  `);
+  return BigInt(String(result.rows[0]?.total ?? "0"));
+}
+
 function onTime(
   claim: WfcClaimRow,
   link: LinkRow,
   intent: IntentRow,
   now: Date,
+  providerRefunded: bigint,
 ): boolean {
   return (
     claim.status === "pending_payment" &&
+    providerRefunded === 0n &&
     claim.holdExpiresAt !== null &&
     intent.paidAt !== null &&
     intent.paidAt < claim.holdExpiresAt &&
@@ -386,7 +408,15 @@ export async function settleWfcIntent(
     !(PAID_INTENT_STATUSES as readonly string[]).includes(intent.status)
   )
     return "unchanged";
-  if (onTime(claim, link, intent, now)) {
+  if (
+    onTime(
+      claim,
+      link,
+      intent,
+      now,
+      await linkProviderRefundedIdr(tx, context, link.id),
+    )
+  ) {
     const row = await setClaim(tx, context, claim.id, {
       status: "confirmed",
       paidIdr: claim.priceIdr,

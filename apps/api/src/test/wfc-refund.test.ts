@@ -353,6 +353,12 @@ type Held = Awaited<ReturnType<typeof hold>>;
 
 /** The provider confirms the code, then the consumer settles it. */
 async function pay(s: Shop, h: Held) {
+  await receive(s, h);
+  return settle(s, h);
+}
+
+/** The provider confirms the code (verified webhook); no event delivered yet. */
+async function receive(s: Shop, h: Held) {
   const at = new Date();
   await confirmPayment(
     s.world.context,
@@ -368,6 +374,10 @@ async function pay(s: Shop, h: Held) {
     { type: "system" },
     at,
   );
+}
+
+/** The `payment.paid` event of the code reaches the WFC consumer. */
+function settle(s: Shop, h: Held) {
   return handleWfcPaymentPaid(s.world.context, {
     id: randomUUID(),
     name: "payment.paid",
@@ -717,5 +727,39 @@ describe("refund events", () => {
     expect(await providerRefund(s, h, PRICE)).toBe("ignored");
     delete process.env.EDGE_MODE;
     expect(await claimOf(s, h.claimId)).toMatchObject({ status: "confirmed" });
+  });
+});
+
+// ---- architect review P1: a provider refund before the seat is issued ------
+
+describe("a provider refund before settlement", () => {
+  for (const amount of [PRICE, 50_000])
+    it(`refunded ${amount} by the provider while pending: no seat, refunds stop at what is left`, async () => {
+      const s = await shop();
+      const h = await hold(s);
+      await receive(s, h);
+      expect(await providerRefund(s, h, amount)).toBe("unchanged");
+      const first = await settle(s, h);
+      expect(first).not.toBe("confirmed");
+      expect(await settle(s, h)).toBe("unchanged");
+      await sweepWfcHolds(s.world.context, new Date(Date.now() + 2 * HOUR));
+      expect((await claimOf(s, h.claimId)).status).toBe("cancelled");
+      // The provider's refund plus ours never exceed what was paid.
+      expect(total(await refundsOf(s, h.linkId))).toBe(PRICE - amount);
+      expect((await refundsOf(s, h.linkId)).length).toBe(
+        amount === PRICE ? 0 : 1,
+      );
+    });
+
+  it("the sweep settling it past the grace issues no seat either", async () => {
+    const s = await shop();
+    const h = await hold(s);
+    await receive(s, h);
+    await providerRefund(s, h, PRICE);
+    // No event delivered: the sweep settles the paid code past the grace.
+    await sweepWfcHolds(s.world.context, new Date(Date.now() + 2 * HOUR));
+    await sweepWfcHolds(s.world.context, new Date(Date.now() + 3 * HOUR));
+    expect((await claimOf(s, h.claimId)).status).toBe("cancelled");
+    expect(await refundsOf(s, h.linkId)).toEqual([]);
   });
 });
