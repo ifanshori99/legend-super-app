@@ -509,8 +509,9 @@ async function requeueSaleDependents(
 
 /**
  * legend-3r6r: a row parked non-retryable `AUTO_JOURNAL_RECEIPT_DEAD_LETTERED`
- * waits for its payment.paid, which an operator may replay. Once any
- * payment.paid of the outlet posts, those rows become retryable and due now;
+ * waits for its payment.paid (or, for a fund payout, payment.funds_unallocated,
+ * legend-v9bfj), which an operator may replay. Once any such receipt of the
+ * outlet posts, those rows become retryable and due now;
  * a row whose receipt is still dead re-parks (the guard decides again), so
  * the release can neither book twice nor loop. Tenant and outlet scoped.
  */
@@ -520,7 +521,11 @@ async function requeueReceiptDependents(
   stored: StoredAutoJournalEvent,
   now: Date,
 ): Promise<void> {
-  if (stored.eventName !== "payment.paid") return;
+  if (
+    stored.eventName !== "payment.paid" &&
+    stored.eventName !== "payment.funds_unallocated"
+  )
+    return;
   await tx
     .update(autoJournalParked)
     .set({ retryable: true, nextRetryAt: now })

@@ -1508,11 +1508,14 @@ export const DEAD_LETTERED_RECEIPT_BOUND_MS = 3 * 24 * 60 * 60 * 1000;
  * is held back by a dead letter older than the bound (the head of the intent's
  * undelivered events, see below). A live (ready/queued) head, a young dead
  * letter, or a receipt parked retryable (no outbox row) keeps the plain wait.
+ * legend-v9bfj: a fund receipt (payment.funds_unallocated, aggregate = the
+ * fund) is judged the same way; `ids` are then fund ids.
  */
 async function assertNotDeadLettered(
   tx: Tx,
   tenantId: TenantId,
   intentIds: readonly string[],
+  receiptEvent: "payment.paid" | "payment.funds_unallocated" = "payment.paid",
 ): Promise<void> {
   const rows = await tx
     .select({
@@ -1543,7 +1546,7 @@ async function assertNotDeadLettered(
     const head = own[0];
     if (
       head !== undefined &&
-      own.some((row) => row.name === "payment.paid") &&
+      own.some((row) => row.name === receiptEvent) &&
       head.dispatchState === "dead" &&
       head.deadLetteredAt !== null &&
       head.deadLetteredAt.getTime() <= cutoff
@@ -3205,10 +3208,23 @@ export async function autoJournalFactOf(
         unallocatedFundId: refund.unallocatedFundId,
       });
       const backingState = await backingStateOf(tx, tenantId, backing);
-      if (backingState === "pending")
+      if (backingState === "pending") {
+        // legend-v9bfj: like a sale, a payout stops waiting on a receipt that
+        // sat dead-lettered past the bound (parked non-retryable, released
+        // when the receipt is replayed and posts).
+        if (backing.kind === "fund")
+          await assertNotDeadLettered(
+            tx,
+            tenantId,
+            [backing.fundId],
+            "payment.funds_unallocated",
+          );
+        else if (backing.kind === "intent")
+          await assertNotDeadLettered(tx, tenantId, [backing.intentId]);
         throw new AutoJournalReceiptPending(
           "Receipt behind a payout is not booked yet",
         );
+      }
       if (backingState === "none")
         throw new AutoJournalReceiptMissing(
           "Receipt behind a payout will never be booked",
