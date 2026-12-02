@@ -60,6 +60,7 @@ import {
   tables,
 } from "../db/schema/index.ts";
 import { outlets } from "../db/schema/platform-org.ts";
+import { liveWfcPasses } from "./wfc-pass-access.ts";
 import { NOT_TRAINING_SQL } from "./metric-sources/sales.ts";
 import { appendNotificationEvent } from "./notification-events.ts";
 import { buildRecipients } from "./service-request.service.ts";
@@ -391,6 +392,19 @@ export async function evaluateMinSpend(
       )
       .orderBy(asc(sessionParticipants.joinedAt), asc(sessionParticipants.id));
 
+    // Brief 1275 W6: a member whose WFC pass is live (its slot runs) already
+    // paid for the seat and its credit; no reminder for that member.
+    const passHolders = new Set(
+      (
+        await liveWfcPasses(tx, {
+          tenantId,
+          outletId,
+          zoneId: policy.zoneId,
+          now,
+        })
+      ).flatMap((pass) => (pass.userId === null ? [] : [pass.userId])),
+    );
+
     for (const session of below) {
       const inSession = participants.filter(
         (participant) => participant.sessionId === session.id,
@@ -398,7 +412,9 @@ export async function evaluateMinSpend(
       const userIds = [
         ...new Set(
           inSession.flatMap((participant) =>
-            participant.userId !== null ? [participant.userId] : [],
+            participant.userId !== null && !passHolders.has(participant.userId)
+              ? [participant.userId]
+              : [],
           ),
         ),
       ];

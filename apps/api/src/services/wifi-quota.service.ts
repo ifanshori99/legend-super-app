@@ -53,6 +53,7 @@ import { appendOutbox } from "./core-outbox.ts";
 import type { Tx } from "./inventory-ops.shared.ts";
 import { outletBusinessDayClock } from "./outlet-clock.ts";
 import { toWifiPolicy } from "./wifi-policy.service.ts";
+import { liveWfcPasses } from "./wfc-pass-access.ts";
 
 export type { WifiSessionRow };
 
@@ -114,6 +115,33 @@ export function accrueUsage(
     usedMinutes,
     accruedAt: new Date(row.accruedAt.getTime() + counted * MINUTE_MS),
   };
+}
+
+/**
+ * Wi-Fi minutes a live WFC pass of the member grants in the policy's zone right
+ * now: the slot length of the longest one, 0 without a pass. A policy without a
+ * zone (a bare contract object) grants nothing.
+ */
+async function wfcPassQuotaMinutes(
+  tx: Tx,
+  tenantId: TenantId,
+  input: {
+    policy: WifiPolicy;
+    outletId: OutletId;
+    customerProfileId: string;
+    now: Date;
+  },
+): Promise<number> {
+  const zoneId = input.policy.zoneId as string | undefined;
+  if (zoneId === undefined) return 0;
+  const passes = await liveWfcPasses(tx, {
+    tenantId,
+    outletId: input.outletId,
+    zoneId,
+    now: input.now,
+    customerProfileId: input.customerProfileId,
+  });
+  return passes.reduce((best, pass) => Math.max(best, pass.slotMinutes), 0);
 }
 
 /**
@@ -209,11 +237,18 @@ export async function computeAccountQuota(
     key !== undefined && key.length <= MAX_TIER_KEY_LENGTH ? key : undefined;
 
   const isPeak = isPeakAt(input.policy, input.now, input.outletTimeZone);
-  const quotaMinutes = wifiQuotaMinutesForOrders(input.policy, {
+  const ordinaryMinutes = wifiQuotaMinutesForOrders(input.policy, {
     isPeak,
     orderNetSpendIdr,
     ...(tierKey === undefined ? {} : { tierKey }),
   });
+  // Brief 1275 W6: a live WFC pass lifts the quota to the length of its slot
+  // (never lowers it, never adds to it; the longest slot wins).
+  const passMinutes = await wfcPassQuotaMinutes(tx, tenantId, input);
+  const quotaMinutes = Math.min(
+    WIFI_MAX_DAILY_MINUTES,
+    Math.max(ordinaryMinutes, passMinutes),
+  );
   return { quotaMinutes, isPeak, tierKey };
 }
 
