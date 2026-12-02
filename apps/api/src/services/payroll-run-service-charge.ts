@@ -19,11 +19,7 @@
 // lock.
 
 import { and, asc, eq, gt } from "drizzle-orm";
-import {
-  idr,
-  type Idr,
-  type ScopedTenantContext,
-} from "@starter/shared/core";
+import { idr, type Idr, type ScopedTenantContext } from "@starter/shared/core";
 import {
   payslipLineSchema,
   type PayrollRunId,
@@ -128,8 +124,7 @@ export function assertServiceChargeLinesMatchPools(
     lines: readonly Pick<PayslipLine, "category" | "sourceId" | "amountIdr">[];
   }[],
 ): void {
-  const key = (poolId: string, employeeId: string) =>
-    `${poolId}|${employeeId}`;
+  const key = (poolId: string, employeeId: string) => `${poolId}|${employeeId}`;
   const expected = new Map<string, number>();
   for (const share of shares)
     expected.set(
