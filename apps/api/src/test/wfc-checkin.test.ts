@@ -553,6 +553,14 @@ describe("check-in", () => {
     );
     expect(again.status).toBe("checked_in");
     expect(await auditCount(s.world, "wfc_claim.checked_in", claim.id)).toBe(1);
+    // W11: the check-in opens the meal credit once, as sold (a repeat adds none).
+    expect(
+      await q(
+        s.world,
+        "SELECT type, amount_idr::text AS amount FROM wfc_credit_entries WHERE reservation_id = $1",
+        [claim.id],
+      ),
+    ).toEqual([{ type: "grant", amount: expect.any(String) }]);
   });
 
   it("refuses before the slot starts and from its end on", async () => {

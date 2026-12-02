@@ -1074,6 +1074,20 @@ export async function refundPosOrder(
             "Transaksi ini dibayar dengan poin member; refund transaksi berpoin belum tersedia.",
           );
       }
+      // legend-zmtrl.12 W11: a WFC credit tender has no refund path after
+      // the sale closed either (only a void gives it back, the same day):
+      // refuse before anything is written so the credit never becomes money.
+      if (
+        tenders.some(
+          (tender) =>
+            tender.status === "captured" && tender.method === "wfc_credit",
+        )
+      )
+        throw new HttpError(
+          409,
+          "REFUND_WFC_CREDIT_UNSUPPORTED",
+          "Transaksi ini dibayar dengan kredit WFC; refund transaksi berkredit belum tersedia.",
+        );
       // 1272 V1 P3 2: an older points tender with no ledger row has no
       // return path either, so it never counts as money the guest paid in:
       // the refund can never pay out cash for the points part.

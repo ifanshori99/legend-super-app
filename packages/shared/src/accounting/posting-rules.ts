@@ -199,11 +199,7 @@ export function payrollLockedVariant(
  * here. The refund line is the mirror: a refunded sale gives the credit back
  * to the pass (a liability again), never money.
  */
-const wfcCreditPaidLine: L = [
-  "customer_deposit",
-  "debit",
-  "paidWfcCreditIdr",
-];
+const wfcCreditPaidLine: L = ["customer_deposit", "debit", "paidWfcCreditIdr"];
 const wfcCreditRefundLine: L = [
   "customer_deposit",
   "credit",

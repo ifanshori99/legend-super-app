@@ -40,6 +40,9 @@ import { db } from "../db/index.ts";
 import { wfcSeatReservations } from "../db/schema/wfc-seat.ts";
 import { withTenant } from "../db/tenant.ts";
 import { setDeviceOutletResolver } from "../services/device-pin.service.ts";
+import { DEVICE_TOKEN_HEADER } from "@starter/shared/platform";
+import { signDeviceToken } from "../lib/device-token.ts";
+import { refundPosOrder } from "../services/pos-order-corrections.ts";
 import {
   setPosReceiptPort,
   type PosReceiptPort,
@@ -430,7 +433,7 @@ const tender = (
     .set(originHeader)
     .send({ idempotencyKey: key, expectedStatus: order.status, ...body });
 
-const credit = (order: CreatedOrder, key?: string) =>
+const credit = (order: CreatedOrder, key?: ReturnType<typeof randomUUID>) =>
   tender(order, { method: "wfc_credit" }, key);
 
 const errorCodeOf = (body: { error?: { code?: string }; code?: string }) =>
@@ -709,6 +712,73 @@ describe("giving the credit back", () => {
 });
 
 // ---- the ledger ---------------------------------------------------------------
+
+describe("refund of a sale paid with credit", () => {
+  it("is refused, so the credit never becomes money", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, { creditIdr: 20_000 });
+    const order = await newOrder(member, [[world.kopi, 2]]);
+    const paidWithCredit = await credit(order);
+    expect(paidWithCredit.status).toBe(201);
+    const cash = await world.client
+      .post(
+        `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/tenders`,
+      )
+      .set(world.headers)
+      .set(originHeader)
+      .set(
+        DEVICE_TOKEN_HEADER,
+        signDeviceToken({
+          version: 1,
+          issuedAt: Math.floor(Date.now() / 1000),
+          tenantId: world.tenant.tenantId,
+          brandId: null,
+          deviceId: DEVICE_ID,
+        }),
+      )
+      .send({
+        idempotencyKey: randomUUID(),
+        expectedStatus: paidWithCredit.body.data.order.status as string,
+        method: "cash",
+        receivedIdr: 60_000,
+      });
+    expect(cash.status, JSON.stringify(cash.body)).toBe(201);
+    const completed = await world.client
+      .post(
+        `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/complete`,
+      )
+      .set(world.headers)
+      .set(originHeader)
+      .send({
+        idempotencyKey: randomUUID(),
+        expectedStatus: cash.body.data.order.status as string,
+      });
+    expect(completed.status, JSON.stringify(completed.body)).toBe(200);
+    const refund = await refundPosOrder(
+      scopedContext(),
+      {
+        userId: userIdSchema.parse(world.cashierId),
+        deviceId: null,
+        expectedVersion: null,
+      },
+      outletIdSchema.parse(world.tenant.outletId),
+      order.id,
+      {
+        idempotencyKey: randomUUID(),
+        amountIdr: 10_000,
+        reason: "quality_complaint",
+        reasonNote: "Refund atas penjualan berkredit",
+      } as Parameters<typeof refundPosOrder>[4],
+    ).then(
+      () => null,
+      (error: unknown) => error as { status?: number; code?: string },
+    );
+    expect(refund?.code).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(refund?.status).toBe(409);
+    // The credit stays spent.
+    expect(await balance(claim)).toBe(0);
+  });
+});
 
 describe("credit ledger guard", () => {
   const insert = (
