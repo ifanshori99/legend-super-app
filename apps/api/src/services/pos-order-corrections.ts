@@ -97,7 +97,10 @@ import {
   type Locked,
   type PosCaller,
 } from "./pos-order-support.ts";
-import { requestPosRefundGatewayPart } from "./pos-refund-gateway.ts";
+import {
+  gatewayRefundsOfPosRefund,
+  requestPosRefundGatewayPart,
+} from "./pos-refund-gateway.ts";
 import {
   assertPosTicketRefundAmount,
   providerCutLeftIdr,
@@ -142,7 +145,10 @@ function voidDto(row: VoidRow): PosVoid {
   });
 }
 
-function refundDto(row: RefundRow): PosRefund {
+function refundDto(
+  row: RefundRow,
+  gatewayRefunds?: PosRefund["gatewayRefunds"],
+): PosRefund {
   return posRefundSchema.parse({
     id: row.id,
     tenantId: row.tenantId,
@@ -158,6 +164,7 @@ function refundDto(row: RefundRow): PosRefund {
     approvalRequestId: row.approvalRequestId,
     overrideId: row.overrideId,
     refundedAt: row.refundedAt.toISOString(),
+    ...(gatewayRefunds ? { gatewayRefunds } : {}),
   });
 }
 
@@ -1902,7 +1909,10 @@ export async function refundPosOrder(
           },
           now,
         );
-      return refundDto(row);
+      return refundDto(
+        row,
+        await gatewayRefundsOfPosRefund(tx, context.tenant.tenantId, row.id),
+      );
     },
     requestedAt,
   );

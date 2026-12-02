@@ -462,8 +462,10 @@ type Owed = {
 async function owedOf(
   posRefundId: string,
   as: ReturnType<typeof agent> = staff.client,
+  host?: string,
 ): Promise<Owed[]> {
-  const response = await as.get(`${LIST}?limit=100`);
+  const request = as.get(`${LIST}?limit=100`);
+  const response = await (host ? request.set("Host", host) : request);
   expect(response.status).toBe(200);
   return (response.body.data as Owed[]).filter(
     (row) => row.posRefundId === posRefundId,
@@ -665,7 +667,7 @@ describe("legend-4itg8 the list of POS gateway refund parts nobody paid", () => 
     await fileGatewayPart(sale, posRefundId, [gatewayLine(sale, 30_000)]);
     expect(await owedOf(posRefundId)).toHaveLength(1);
 
-    expect(await owedOf(posRefundId, otherFinance)).toEqual([]);
+    expect(await owedOf(posRefundId, otherFinance, otherTenant.hostname)).toEqual([]);
     const elsewhere = await staff.client.get(
       `${LIST}?limit=100&outletId=${seededOutletB}`,
     );

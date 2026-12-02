@@ -26,6 +26,7 @@ import * as settlementEmit from "../services/payment-settlement-emit.service.ts"
 import * as settlementImport from "../services/payment-settlement-import.service.ts";
 import * as refunds from "../services/payment-refund.service.ts";
 import * as followups from "../services/system-refund-followup.ts";
+import { listPosGatewayRefundFollowups } from "../services/pos-refund-gateway-followup.ts";
 import * as refundHolds from "../services/refund-recon-hold.service.ts";
 
 export const paymentAdminRouter = Router();
@@ -294,6 +295,19 @@ paymentAdminRouter.get(
         scope(req),
         actor(req),
         contract.listHeldRefundFollowups.query.parse(req.query),
+      ),
+    );
+  },
+);
+paymentAdminRouter.get(
+  route(contract.listPosGatewayRefundFollowups.path),
+  viewQuery,
+  async (req, res) => {
+    res.json(
+      await listPosGatewayRefundFollowups(
+        scope(req),
+        actor(req),
+        contract.listPosGatewayRefundFollowups.query.parse(req.query),
       ),
     );
   },

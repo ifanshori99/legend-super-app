@@ -30,7 +30,7 @@ import {
 } from "@starter/shared/core";
 import { tenderBucket } from "@starter/shared/pos";
 import type { SystemRefundActor } from "@starter/shared/payment/admin";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { paymentIntents, paymentRefunds } from "../db/schema/index.ts";
 import { HttpError } from "../lib/http-error.ts";
 import { recordAudit } from "./core-audit.ts";
@@ -229,4 +229,30 @@ export async function requestPosRefundGatewayPart(
       },
     );
   }
+}
+
+/**
+ * legend-4itg8: the WS-05 refund requests a POS refund filed for its gateway
+ * part, for the POS refund response. Only requests that exist (a shortfall or
+ * a skipped intent files none); the owed remainder is the follow-up list's.
+ */
+export async function gatewayRefundsOfPosRefund(
+  tx: Tx,
+  tenantId: string,
+  posRefundId: string,
+): Promise<{ refundId: string; amountIdr: number; status: string }[]> {
+  const result = await tx.execute(sql`
+    SELECT r.id::text AS refund_id, r.amount_idr::text AS amount, r.status
+      FROM payment_admin_idempotency k
+      JOIN payment_refunds r ON r.tenant_id = k.tenant_id
+        AND r.id::text = k.response->>'refundId'
+     WHERE k.tenant_id = ${tenantId}
+       AND k.key LIKE ${`pos-refund-gateway:${posRefundId}:%`}
+     ORDER BY r.created_at, r.id
+  `);
+  return result.rows.map((row) => ({
+    refundId: String(row.refund_id),
+    amountIdr: Number(row.amount),
+    status: String(row.status),
+  }));
 }

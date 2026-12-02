@@ -356,7 +356,7 @@ export async function settleSystemRefundFailure(
  * A follow-up list cursor: `[createdAt or heldAt (ISO), id (uuid)]`. A cursor
  * that does not decode or has other parts answers 422, never a database error.
  */
-function parseFollowupCursor(cursor: string): [string, string] {
+export function parseFollowupCursor(cursor: string): [string, string] {
   let key: ReturnType<typeof decodeCursor>;
   try {
     key = decodeCursor(cursor);
