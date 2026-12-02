@@ -139,7 +139,13 @@ async function seedSale(options: SaleOptions = {}): Promise<string> {
           status, business_date, placed_at)
        VALUES ($1, $2, $3, $4, 'pos', 'takeaway', 'pay_first', 50000, 0, 0, 5000, 0, $5,
                'completed', '2026-11-01', now())`,
-      [orderId, tenant.tenantId, tenant.outletId, `EC-${orderId.slice(0, 8)}`, AMOUNT],
+      [
+        orderId,
+        tenant.tenantId,
+        tenant.outletId,
+        `EC-${orderId.slice(0, 8)}`,
+        AMOUNT,
+      ],
     );
     await client.query(
       `INSERT INTO pos_orders (order_id, tenant_id, outlet_id, channel, submitted_at, completed_at)
@@ -225,9 +231,10 @@ async function clean(): Promise<void> {
     await client.query(`DELETE FROM edc_settlement_rows WHERE tenant_id = $1`, [
       tenant.tenantId,
     ]);
-    await client.query(`DELETE FROM edc_settlement_files WHERE tenant_id = $1`, [
-      tenant.tenantId,
-    ]);
+    await client.query(
+      `DELETE FROM edc_settlement_files WHERE tenant_id = $1`,
+      [tenant.tenantId],
+    );
     // Rows of earlier tests become manual slips, which this alarm ignores
     // (a final order's tenders cannot be changed).
     await client.query(
