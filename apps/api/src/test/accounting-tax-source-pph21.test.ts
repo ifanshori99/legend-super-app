@@ -113,6 +113,7 @@ type World = {
   cash: string;
   expense: string;
   pph21: string;
+  receivable: string;
   oct: string;
   nov: string;
 };
@@ -129,6 +130,7 @@ async function makeEntity(
     cash: randomUUID(),
     expense: randomUUID(),
     pph21: randomUUID(),
+    receivable: randomUUID(),
   };
   await owner.query(
     "INSERT INTO legal_entities (id, tenant_id, name, is_pkp) VALUES ($1, $2, $3, false)",
@@ -143,8 +145,16 @@ async function makeEntity(
     `INSERT INTO chart_of_accounts (id, tenant_id, legal_entity_id, code, name, type, report_group)
      VALUES ($1, $4, $5, '1101', 'Kas', 'asset', 'current_asset'),
             ($2, $4, $5, '6101', 'Beban Gaji', 'expense', 'operating_expense'),
-            ($3, $4, $5, '2202', 'Utang PPh 21', 'liability', 'current_liability')`,
-    [accounts.cash, accounts.expense, accounts.pph21, tenantId, entity],
+            ($3, $4, $5, '2202', 'Utang PPh 21', 'liability', 'current_liability'),
+            ($6, $4, $5, '1204', 'Piutang Karyawan', 'asset', 'current_asset')`,
+    [
+      accounts.cash,
+      accounts.expense,
+      accounts.pph21,
+      tenantId,
+      entity,
+      accounts.receivable,
+    ],
   );
   await owner.query(
     `INSERT INTO account_mappings (tenant_id, legal_entity_id, role, account_id)
@@ -233,11 +243,21 @@ async function makeEmployee(
 function calculationOf(
   world: World,
   employee: Employee,
-  slip: { baseIdr: number; taxIdr: number },
+  slip: {
+    baseIdr: number;
+    taxIdr: number;
+    receivableIdr?: number;
+    collectedIdr?: number;
+  },
   periodStart: string,
   periodEnd: string,
 ) {
   const { baseIdr, taxIdr } = slip;
+  // Employee receivable (B8): PPh 21 owed stays taxIdr, only the rest is withheld.
+  const receivable = slip.receivableIdr ?? 0;
+  const collected = slip.collectedIdr ?? 0;
+  const withheld = taxIdr - receivable;
+  const deductions = withheld + collected;
   return payslipCalculationSchema.parse({
     employeeId: employee.id,
     employeeNo: "EMP-0001",
@@ -248,8 +268,8 @@ function calculationOf(
     periodEnd,
     payDate: periodEnd,
     grossIdr: baseIdr,
-    deductionsIdr: taxIdr,
-    netIdr: baseIdr - taxIdr,
+    deductionsIdr: deductions,
+    netIdr: baseIdr - deductions,
     pph21Idr: taxIdr,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
@@ -266,16 +286,34 @@ function calculationOf(
         quantity: null,
         sourceId: null,
       },
-      {
-        componentCode: "PPH21",
-        name: "PPh 21",
-        category: "pph21",
-        kind: "deduction",
-        amountIdr: taxIdr,
-        taxable: false,
-        quantity: null,
-        sourceId: null,
-      },
+      ...(withheld > 0
+        ? [
+            {
+              componentCode: "PPH21",
+              name: "PPh 21",
+              category: "pph21",
+              kind: "deduction",
+              amountIdr: withheld,
+              taxable: false,
+              quantity: null,
+              sourceId: null,
+            },
+          ]
+        : []),
+      ...(collected > 0
+        ? [
+            {
+              componentCode: "PIUTANG21",
+              name: "Penagihan piutang PPh 21",
+              category: "pph21_receivable",
+              kind: "deduction",
+              amountIdr: collected,
+              taxable: false,
+              quantity: null,
+              sourceId: null,
+            },
+          ]
+        : []),
     ],
     bpjs: [],
     tax: {
@@ -285,11 +323,12 @@ function calculationOf(
       terRateBp: 250,
       taxableGrossIdr: baseIdr,
       pph21Idr: taxIdr,
-      pph21WithheldIdr: taxIdr,
+      pph21WithheldIdr: withheld,
       taxAllowanceIdr: 0,
       pph21EmployerBorneIdr: 0,
       pph21RefundIdr: 0,
       pph21EmployerRefundIdr: 0,
+      ...(receivable > 0 ? { pph21ReceivableIdr: receivable } : {}),
       noTaxIdSurchargeApplied: employee.npwp === null,
       grossSchemeBaseIdr: baseIdr,
       employerSchemeBaseIdr: 0,
@@ -315,7 +354,15 @@ const PATHS: Record<RunStatus, (keyof typeof RUN_STEPS)[]> = {
   reversed: ["simulated", "hr_approved", "approved", "locked", "reversed"],
 };
 
-type Slip = { employee: Employee; baseIdr: number; taxIdr: number };
+type Slip = {
+  employee: Employee;
+  baseIdr: number;
+  taxIdr: number;
+  /** Part of taxIdr above the pay left: an employee receivable (B8). */
+  receivableIdr?: number;
+  /** Earlier receivable collected from this slip's pay. */
+  collectedIdr?: number;
+};
 
 type PostedRun = {
   runId: string;
@@ -427,6 +474,16 @@ async function seedRun(
   if (posted && ledger !== "none") {
     const credited = ledger === "match" ? taxIdr : ledger;
     const gross = slips.reduce((sum, s) => sum + s.baseIdr, 0);
+    // Net employee receivable raised (+) or collected (-) by the run: Dr / Cr 1204.
+    const recv = slips.reduce(
+      (sum, s) => sum + (s.receivableIdr ?? 0) - (s.collectedIdr ?? 0),
+      0,
+    );
+    const receivableLine = (sign: 1 | -1): Posting => [
+      world.receivable,
+      sign * recv > 0 ? sign * recv : 0,
+      sign * recv < 0 ? -sign * recv : 0,
+    ];
     entryId = await postEntry(world, {
       period: period === "2026-10" ? world.oct : world.nov,
       entryDate: end,
@@ -434,7 +491,8 @@ async function seedRun(
       sourceId: runId,
       lines: [
         [world.expense, gross, 0],
-        [world.cash, 0, gross - credited],
+        receivableLine(1),
+        [world.cash, 0, gross - credited + recv],
         [world.pph21, 0, credited],
       ],
     });
@@ -446,7 +504,8 @@ async function seedRun(
         end,
         [
           [world.expense, 0, gross],
-          [world.cash, gross - credited, 0],
+          receivableLine(-1),
+          [world.cash, gross - credited + recv, 0],
           [world.pph21, credited, 0],
         ],
       );
@@ -593,6 +652,78 @@ describe("legend-v4v7c PPh 21 tax line source", () => {
     });
     // The lines add up to what the ledger holds on PPh 21 payable.
     expect(lines.reduce((sum, line) => sum + line.taxIdr, 0)).toBe(460_000);
+  });
+
+  it("legend-f2rv an employee receivable (B8) stays inside the PPh 21 owed: the line is the deposit T (withheld + receivable), a later collection adds nothing, and the lines still equal the ledger", async () => {
+    const world = await makeEntity(await makeTenant());
+    const sari = await makeEmployee(world, {
+      name: "Sari Wulandari",
+      npwp: "012345678901234",
+    });
+    const budi = await makeEmployee(world, {
+      name: "Budi Santoso",
+      npwp: "098765432109876",
+    });
+    // Sari owes 250_000: 150_000 withheld, 100_000 left as a receivable.
+    await seedRun(world, {
+      status: "locked",
+      slips: [
+        {
+          employee: sari,
+          baseIdr: 10_000_000,
+          taxIdr: 250_000,
+          receivableIdr: 100_000,
+        },
+        { employee: budi, baseIdr: 6_000_000, taxIdr: 90_000 },
+      ],
+    });
+    // Same month, second run: the receivable is collected from pay (open item
+    // 972). It is a deduction, not new tax: Sari's PPh 21 only grows by 120_000.
+    await seedRun(world, {
+      status: "paid",
+      runType: "off_cycle",
+      slips: [
+        {
+          employee: sari,
+          baseIdr: 4_000_000,
+          taxIdr: 120_000,
+          collectedIdr: 100_000,
+        },
+      ],
+    });
+
+    const lines = await pph21Lines(world);
+
+    expect(lineOf(lines, sari)).toMatchObject({
+      baseIdr: 14_000_000,
+      taxIdr: 370_000, // not 270_000 (cash withheld) and not 470_000 (collection added)
+    });
+    expect(lineOf(lines, budi)).toMatchObject({ taxIdr: 90_000 });
+    expect(lines.reduce((sum, line) => sum + line.taxIdr, 0)).toBe(460_000);
+  });
+
+  it("legend-f2rv refuses when the ledger holds only the withheld part of a PPh 21 that carries a receivable: the deposit would be short", async () => {
+    const world = await makeEntity(await makeTenant());
+    const sari = await makeEmployee(world, {
+      name: "Sari Wulandari",
+      npwp: "012345678901234",
+    });
+    await seedRun(world, {
+      status: "locked",
+      ledger: 150_000, // T - receivable: what a posting of the cash withheld would hold
+      slips: [
+        {
+          employee: sari,
+          baseIdr: 10_000_000,
+          taxIdr: 250_000,
+          receivableIdr: 100_000,
+        },
+      ],
+    });
+
+    await expect(pph21Lines(world)).rejects.toMatchObject({
+      code: "TAX_REPORT_SOURCE_UNAVAILABLE",
+    });
   });
 
   it("legend-v4v7c legend-0af6c masks NPWP and falls back to masked NIK when NPWP is absent", async () => {
