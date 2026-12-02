@@ -6,7 +6,8 @@
 //   issued, `paid_idr` = price) only while it is `pending_payment`, the code
 //   was paid before the hold ran out (the provider's payment time, not the
 //   delivery time), the slot has not ended, the link was never cancelled and
-//   paid in full, and sales are still on. The database guard proves the link.
+//   paid in full, the provider refunded nothing on any code of the link (W3
+//   review P1), and sales are still on. The database guard proves the link.
 // - Late (most restrictive, W1 re-review): anything else never issues a seat.
 //   A pending claim is cancelled and its link closed; the money of a cancelled
 //   claim is recorded (`paid_idr`, when the link is paid in full) and refunded
@@ -44,6 +45,7 @@ import { recordAudit } from "./core-audit.ts";
 import { auditFacility, pgErrorCode, type Tx } from "./facility-shared.ts";
 import { idempotentPaymentAdminWrite } from "./payment-admin-idempotency.ts";
 import { refundableBalance } from "./payment-admin.service.ts";
+import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-foreign-sql.ts";
 import { openRefundChainSafely } from "./payment-refund.service.ts";
 import { appendPaymentEvent } from "./payment-support.ts";
 import { cancelPaymentLinkInTx } from "./payment.service.ts";
@@ -78,7 +80,7 @@ export type WfcPaymentOutcome =
   /** Claim cancelled and its money recorded; the refund is left to the sweep. */
   | "late_refund_failed";
 
-type IntentRow = typeof paymentIntents.$inferSelect;
+export type IntentRow = typeof paymentIntents.$inferSelect;
 type LinkRow = typeof paymentLinks.$inferSelect;
 
 async function loadLink(
@@ -100,7 +102,7 @@ async function loadLink(
 }
 
 /** Refunds (not failed, not of a parked fund) of every code of the link. */
-async function linkRefundsIdr(
+export async function linkRefundsIdr(
   tx: Tx,
   context: ScopedTenantContext,
   linkId: string,
@@ -143,6 +145,73 @@ async function closeLateRefund(
     lateRefundRequest(intentId),
     () => Promise.resolve({ refundId: null as string | null }),
   );
+}
+
+/**
+ * Files one WS-05 refund request by `system:wfc` on a paid code of a claim
+ * (approval stays with a person). The caller holds the intent row lock and
+ * has capped `amount` by what the code and the claim still hold.
+ */
+export async function fileWfcRefundRow(
+  tx: Tx,
+  context: ScopedTenantContext,
+  intent: IntentRow,
+  amount: bigint,
+  reason: string,
+  now: Date,
+): Promise<typeof paymentRefunds.$inferSelect> {
+  const [inserted] = await tx
+    .insert(paymentRefunds)
+    .values({
+      tenantId: intent.tenantId,
+      outletId: intent.outletId,
+      paymentIntentId: intent.id,
+      amountIdr: idr(Number(amount)),
+      reason,
+      note: null,
+      requestedBy: WFC_SYSTEM_ACTOR,
+    })
+    .returning();
+  if (!inserted) throw new Error("Refund insert returned no row");
+  const row = await openRefundChainSafely(tx, context, inserted, now);
+  await recordAudit(
+    tx,
+    context,
+    {
+      id: createUlid(now.getTime()),
+      tenantId: context.tenant.tenantId,
+      outletId: row.outletId,
+      actorType: "system",
+      actorId: null,
+      deviceId: null,
+      action: "payment.refund_requested",
+      objectType: "payment_refund",
+      objectId: row.id,
+      reason: row.reason,
+      maskedChanges: {
+        before: null,
+        after: { amountIdr: row.amountIdr, status: row.status },
+      },
+      ipHash: null,
+      sensitiveAccess: false,
+      retentionClass: "audit_2y",
+      createdAt: now.toISOString(),
+    },
+    ["amountIdr", "status"],
+  );
+  await appendPaymentEvent(tx, context, {
+    name: "payment.refund_requested",
+    aggregateId: row.id,
+    outletId: row.outletId,
+    actor: { type: "system" },
+    payload: {
+      refundId: row.id,
+      paymentIntentId: row.paymentIntentId,
+      amountIdr: row.amountIdr,
+    },
+    now,
+  });
+  return row;
 }
 
 /**
@@ -191,58 +260,14 @@ async function requestLateRefund(
         (await linkRefundsIdr(tx, context, claim.paymentLinkId!));
       const amount = free < claimLeft ? free : claimLeft;
       if (amount <= 0n) return { refundId: null as string | null };
-      const [inserted] = await tx
-        .insert(paymentRefunds)
-        .values({
-          tenantId: intent.tenantId,
-          outletId: intent.outletId,
-          paymentIntentId: intent.id,
-          amountIdr: idr(Number(amount)),
-          reason:
-            "Refund pass WFC yang tidak dapat diterbitkan (bayar telat, pesanan kursi batal, atau penjualan ditutup)",
-          note: null,
-          requestedBy: WFC_SYSTEM_ACTOR,
-        })
-        .returning();
-      if (!inserted) throw new Error("Refund insert returned no row");
-      const row = await openRefundChainSafely(tx, context, inserted, now);
-      await recordAudit(
+      const row = await fileWfcRefundRow(
         tx,
         context,
-        {
-          id: createUlid(now.getTime()),
-          tenantId: context.tenant.tenantId,
-          outletId: row.outletId,
-          actorType: "system",
-          actorId: null,
-          deviceId: null,
-          action: "payment.refund_requested",
-          objectType: "payment_refund",
-          objectId: row.id,
-          reason: row.reason,
-          maskedChanges: {
-            before: null,
-            after: { amountIdr: row.amountIdr, status: row.status },
-          },
-          ipHash: null,
-          sensitiveAccess: false,
-          retentionClass: "audit_2y",
-          createdAt: now.toISOString(),
-        },
-        ["amountIdr", "status"],
-      );
-      await appendPaymentEvent(tx, context, {
-        name: "payment.refund_requested",
-        aggregateId: row.id,
-        outletId: row.outletId,
-        actor: { type: "system" },
-        payload: {
-          refundId: row.id,
-          paymentIntentId: row.paymentIntentId,
-          amountIdr: row.amountIdr,
-        },
+        intent,
+        amount,
+        "Refund pass WFC yang tidak dapat diterbitkan (bayar telat, pesanan kursi batal, atau penjualan ditutup)",
         now,
-      });
+      );
       filed = true;
       return { refundId: row.id as string | null };
     },
@@ -250,7 +275,7 @@ async function requestLateRefund(
   return filed ? response.refundId : null;
 }
 
-async function setClaim(
+export async function setClaim(
   tx: Tx,
   context: ScopedTenantContext,
   claimId: string,
@@ -271,7 +296,7 @@ async function setClaim(
 }
 
 /** Cancels a pending claim and closes its link (caller holds link and claim). */
-async function cancelPending(
+export async function cancelPending(
   tx: Tx,
   context: ScopedTenantContext,
   claim: WfcClaimRow,
@@ -300,14 +325,34 @@ async function cancelPending(
   return row;
 }
 
+/**
+ * Money the provider refunded on its own on any code of the link (W3 review
+ * P1): a link the provider already gave money back on never issues a seat.
+ */
+async function linkProviderRefundedIdr(
+  tx: Tx,
+  context: ScopedTenantContext,
+  linkId: string,
+): Promise<bigint> {
+  const result = await tx.execute(sql`
+    SELECT coalesce(sum(${providerRefundedForeignIdrSql(sql`i.tenant_id`, sql`i.id`)}), 0)::text AS total
+      FROM payment_intents i
+     WHERE i.tenant_id = ${context.tenant.tenantId}
+       AND i.payment_link_id = ${linkId}::uuid
+  `);
+  return BigInt(String(result.rows[0]?.total ?? "0"));
+}
+
 function onTime(
   claim: WfcClaimRow,
   link: LinkRow,
   intent: IntentRow,
   now: Date,
+  providerRefunded: bigint,
 ): boolean {
   return (
     claim.status === "pending_payment" &&
+    providerRefunded === 0n &&
     claim.holdExpiresAt !== null &&
     intent.paidAt !== null &&
     intent.paidAt < claim.holdExpiresAt &&
@@ -323,7 +368,7 @@ function onTime(
 }
 
 /** Lock errors are retried (event redelivery, next sweep); never swallowed. */
-function isLockError(error: unknown): boolean {
+export function isLockError(error: unknown): boolean {
   const code = pgErrorCode(error);
   return code === LOCK_NOT_AVAILABLE || code === DEADLOCK_DETECTED;
 }
@@ -363,7 +408,15 @@ export async function settleWfcIntent(
     !(PAID_INTENT_STATUSES as readonly string[]).includes(intent.status)
   )
     return "unchanged";
-  if (onTime(claim, link, intent, now)) {
+  if (
+    onTime(
+      claim,
+      link,
+      intent,
+      now,
+      await linkProviderRefundedIdr(tx, context, link.id),
+    )
+  ) {
     const row = await setClaim(tx, context, claim.id, {
       status: "confirmed",
       paidIdr: claim.priceIdr,

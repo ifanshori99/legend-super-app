@@ -27,6 +27,8 @@ const SYSTEM_KEY_PREFIXES = [
   "fb-refile:late:",
   // Late WFC pass payment (wfc-payment-consumer.ts).
   "wfc-late-refund:",
+  // WFC pass cancelled under its rules (wfc-refund.service.ts).
+  "wfc-cancel-refund:",
 ];
 
 /** Run inside the mutation's tenant transaction, after authorization. */

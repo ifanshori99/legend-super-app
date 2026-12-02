@@ -118,6 +118,7 @@ import {
   handleWfcPaymentPaid,
   sweepWfcHolds,
 } from "./services/wfc-payment-consumer.ts";
+import { handleWfcRefundEvent } from "./services/wfc-refund.service.ts";
 import { handleProfitShareApprovalResolved } from "./services/profit-share-approval-consumers.ts";
 import { handleReconciliationApprovalResolved } from "./services/payment-reconciliation-approval-consumer.ts";
 import { handleApprovalResolved } from "./services/staff-override-consumers.ts";
@@ -387,6 +388,15 @@ const runtime = createWorkerRuntime({
             // hold lapsed, sales closed). Re-read under link -> claim locks.
             if (event.name === "payment.paid" && sweepsCloudOwnedData)
               await handleWfcPaymentPaid(context, event);
+            // Brief 1270 W3, cloud only: a refund paid out (ours or the
+            // provider's own) is recorded on its WFC claim; a provider refund
+            // revokes a pass. Totals re-read under link -> claim locks.
+            if (
+              (event.name === "payment.refunded" ||
+                event.name === "payment.provider_refunded") &&
+              sweepsCloudOwnedData
+            )
+              await handleWfcRefundEvent(context, event);
             // RSV-03 (legend-lb3c): the guest's confirmation message, written
             // only if the booking is still confirmed now. Cloud only, like the
             // reminder: an edge must not message guests.

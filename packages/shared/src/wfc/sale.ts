@@ -106,3 +106,15 @@ export const holdWfcSeatSchema = clientInputSchema({
 export type HoldWfcSeatInput = z.input<typeof holdWfcSeatSchema>;
 
 export const wfcClaimParamsSchema = clientInputSchema({ claimId: uuidSchema });
+
+/**
+ * The outlet cancels a pass before it starts (brief 1270 card W3): always a
+ * full refund, filed by the system and approved by a person.
+ */
+export const cancelWfcClaimByOutletSchema = clientInputSchema({
+  claimId: uuidSchema,
+  reason: z.string().trim().min(3).max(200),
+});
+export type CancelWfcClaimByOutletInput = z.input<
+  typeof cancelWfcClaimByOutletSchema
+>;

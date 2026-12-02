@@ -44,6 +44,7 @@ import { failedRefundHoldsOrderSql } from "./payment-refund-failed-open.ts";
 import { parkedEdgeRefundHoldOfIntent } from "./payment-refund-edge-history.ts";
 import { netPosTendersOfIntentSql } from "./pos-intent-attribution.ts";
 import { depositInUseOfIntent } from "./reservation-deposit-credit.ts";
+import { wfcPassInUseOfIntent, wfcPassRefundRoom } from "./wfc-refund-hold.ts";
 import {
   appendPaymentEvent,
   assertPaymentPermission,
@@ -146,6 +147,12 @@ export async function refundableBalance(
   );
   const qrSaleInUse = await qrSaleInUseOfIntent(tx, intent.tenantId, intent.id);
   const chargeInUse = await chargeInUseOfIntent(tx, intent.tenantId, intent.id);
+  // Brief 1270 W3: a WFC pass that holds or used its seat keeps its money.
+  const wfcPassInUse = await wfcPassInUseOfIntent(
+    tx,
+    intent.tenantId,
+    intent.id,
+  );
   // Brief 1244 r2: a legacy edge refund parked for the order already paid the
   // guest from the drawer. Unreadable history holds the whole cap.
   const parkedEdge = await parkedEdgeRefundHoldOfIntent(tx, {
@@ -159,6 +166,7 @@ export async function refundableBalance(
     posSaleInUse +
     qrSaleInUse +
     chargeInUse +
+    wfcPassInUse +
     (parkedEdge ?? paid);
   const cap = paid > held ? paid - held : 0n;
   return {
@@ -170,6 +178,7 @@ export async function refundableBalance(
     posSaleInUse,
     qrSaleInUse,
     chargeInUse,
+    wfcPassInUse,
     providerRefunded,
     parkedEdgeRefund: parkedEdge,
   };
@@ -677,6 +686,16 @@ export async function createRefund(
             "REFUND_SOURCE_DOCUMENT",
             "Payment belongs to a sales document; refund it from the owning module.",
           );
+        // Brief 1270 W3 (review P2, CTO): a WFC pass is refunded by hand
+        // only once cancelled, and only what no refund covers yet (read
+        // under the intent lock, so two requests never pass it).
+        const wfcRoom = await wfcPassRefundRoom(tx, intent);
+        if (wfcRoom !== null && BigInt(body.amountIdr) > wfcRoom)
+          throw new HttpError(
+            409,
+            "REFUND_WFC_PASS",
+            `Payment is for a WFC pass; only a cancelled pass is refunded here, at most ${wfcRoom} IDR.`,
+          );
         if (
           !intent.paidAt ||
           !["paid", "partially_refunded"].includes(intent.status)
@@ -815,12 +834,19 @@ export async function listRefundablePayments(
     const payments = [];
     for (const intent of intents) {
       if (!intent.paidAt || hasSourceDocument(intent)) continue;
+      const wfcRoom = await wfcPassRefundRoom(tx, intent);
       // The DP a table bill uses is shown as not refundable: paid stays
       // refunded + refundable (contract refine), net of that DP.
       const { cap, reserved } = await refundableBalance(tx, intent, {
         lockDeposit: false,
       });
       if (reserved >= cap) continue;
+      // Brief 1270 W3 (review P2): a pass is listed only with what a cancelled
+      // claim still leaves; shown paid = refunded + refundable (contract).
+      const free = cap - reserved;
+      const refundable =
+        wfcRoom === null ? free : wfcRoom < free ? wfcRoom : free;
+      if (refundable <= 0n) continue;
       const { link, outlet } = await paymentInfo(tx, intent);
       payments.push(
         contract.refundablePaymentSchema.parse({
@@ -829,9 +855,9 @@ export async function listRefundablePayments(
           outletId: intent.outletId,
           outletName: outlet.name,
           method: intent.method,
-          paidAmountIdr: Number(cap),
+          paidAmountIdr: Number(reserved + refundable),
           refundedAmountIdr: Number(reserved),
-          refundableAmountIdr: Number(cap - reserved),
+          refundableAmountIdr: Number(refundable),
           paidAt: intent.paidAt.toISOString(),
         }),
       );
