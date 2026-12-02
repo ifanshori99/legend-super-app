@@ -593,20 +593,37 @@ export function providerCutLeftIdr(input: {
 /**
  * legend-zt3hm: what a refund that takes the ticket lines back must pay at
  * least. `ticketLinesIdr` is what the lines still hold net of the provider
- * cut; the cash room (`roomIdr`) plus the deposit share that the refund of
- * that value returns (never the whole deposit left, it comes back in
- * proportion) bound it, so the ticket can always be taken back by asking
- * its value.
+ * cut; the cash room (`roomIdr`) plus the deposit share that the refund
+ * returns (`depositShareOf`, in proportion to the amount asked, never the
+ * whole deposit left) bound it, so the ticket can always be taken back.
+ *
+ * legend-rblj8: the amount stated here is itself an amount that can be asked.
+ * Asking `X` pays cash up to the room and `depositShareOf(X)` of the deposit,
+ * so the floor is the smallest `X` for which that sum is `X` (asking the
+ * ticket's value pays more deposit than a smaller ask, and the share of the
+ * ticket's value would state a floor that no ask can reach). Never above the
+ * lines, never above what can go out.
  */
 export function ticketRefundRoomIdr(input: {
   ticketLinesIdr: number;
   roomIdr: number;
-  depositShareIdr: number;
+  depositShareOf: (amountIdr: number) => number;
 }): number {
-  return Math.min(
-    Math.max(0, input.ticketLinesIdr),
-    Math.max(0, input.roomIdr) + Math.max(0, input.depositShareIdr),
-  );
+  const lines = Math.max(0, input.ticketLinesIdr);
+  const room = Math.max(0, input.roomIdr);
+  const shareOf = (amountIdr: number) =>
+    Math.max(0, input.depositShareOf(amountIdr));
+  if (room + shareOf(lines) >= lines) return lines;
+  // `ask - share(ask)` rises by 0 or 1 per rupiah asked: the first ask where it
+  // reaches the room pays exactly that ask (the room in cash plus the share).
+  let low = 0;
+  let high = lines;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (middle - shareOf(middle) >= room) high = middle;
+    else low = middle + 1;
+  }
+  return Math.min(lines, room + shareOf(low));
 }
 
 /**

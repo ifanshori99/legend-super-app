@@ -1504,7 +1504,15 @@ export async function refundPosOrder(
       // legend-zmtrl.22: on a credit sale the cash back is held to the
       // non-credit room (what was paid in other tenders less what already went
       // back): a clear 409, never a payout of the credit.
-      if (wfcCreditPaid && !goodsReturnOnly && payout > roomIdr)
+      // legend-5t35t: only the credit cap is this 409. What the provider already
+      // returned is no credit: that case falls through to the paid cap below
+      // (REFUND_EXCEEDS_PAID), so the cashier is not told the credit is the
+      // reason.
+      if (
+        wfcCreditPaid &&
+        !goodsReturnOnly &&
+        payout > Math.max(0, paid - refunded - recoveryGivenIdr)
+      )
         throw wfcCreditRefundRefused();
       if (!goodsReturnOnly)
         assertRefundWithinPaid(
@@ -1557,13 +1565,13 @@ export async function refundPosOrder(
           ticketRoomIdr: ticketRefundRoomIdr({
             ticketLinesIdr,
             roomIdr,
-            depositShareIdr:
+            depositShareOf: (amountIdr) =>
               promoApplication || depositLeftIdr === 0
                 ? depositLeftIdr
                 : Math.min(
-                    ticketLinesIdr,
+                    amountIdr,
                     depositShareOfRefundIdr({
-                      amountIdr: ticketLinesIdr,
+                      amountIdr,
                       posRefundedIdr: posRefunded,
                       depositRefundedIdr: depositRefunded,
                       depositAppliedIdr: Number(order.depositAppliedIdr),
