@@ -1025,6 +1025,11 @@ export async function resolveRefundReconHold(
           },
           ["holdId", "open", "resolution", "providerRefundId", "amountIdr"],
         );
+        // legend-77vru: ORD-09 refunds this hold kept back run again with the
+        // room as it is now (any resolution). Lazy import: import cycle.
+        const { replayHeldRecoveryRefunds } =
+          await import("./order-recovery-refund.ts");
+        await replayHeldRecoveryRefunds(tx, context, intent.id, holdId, now);
         const [labels] = await tx
           .select({ reference: paymentLinks.reference, name: outlets.name })
           .from(paymentLinks)
