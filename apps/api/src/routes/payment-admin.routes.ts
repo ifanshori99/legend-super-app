@@ -28,6 +28,7 @@ import * as refunds from "../services/payment-refund.service.ts";
 import * as followups from "../services/system-refund-followup.ts";
 import { listPosGatewayRefundFollowups } from "../services/pos-refund-gateway-followup.ts";
 import * as refundHolds from "../services/refund-recon-hold.service.ts";
+import * as posGatewayClose from "../services/pos-gateway-manual-close.service.ts";
 
 export const paymentAdminRouter = Router();
 paymentAdminRouter.use(requireAuth, requireTrustedOrigin, requireTenantContext);
@@ -310,6 +311,65 @@ paymentAdminRouter.get(
         contract.listPosGatewayRefundFollowups.query.parse(req.query),
       ),
     );
+  },
+);
+paymentAdminRouter.get(
+  route(contract.listPosGatewayManualCloses.path),
+  viewQuery,
+  async (req, res) => {
+    res.json(
+      await posGatewayClose.listPosGatewayManualCloses(
+        scope(req),
+        actor(req),
+        contract.listPosGatewayManualCloses.query.parse(req.query),
+      ),
+    );
+  },
+);
+paymentAdminRouter.post(
+  route(contract.proposePosGatewayManualClose.path),
+  jsonBody,
+  reconcileRecord,
+  async (req, res) => {
+    const input = contract.proposePosGatewayManualClose.body.parse(req.body);
+    res.status(201).json({
+      data: await posGatewayClose.proposePosGatewayManualClose(
+        scope(req),
+        actor(req),
+        input,
+      ),
+    });
+  },
+);
+paymentAdminRouter.post(
+  route(contract.approvePosGatewayManualClose.path),
+  jsonBody,
+  reconcileRecord,
+  async (req, res) => {
+    res.json({
+      data: await posGatewayClose.approvePosGatewayManualClose(
+        scope(req),
+        actor(req),
+        contract.approvePosGatewayManualClose.params.parse(req.params),
+        contract.approvePosGatewayManualClose.body.parse(req.body),
+        { mfaVerified: (await sessionMfaVerifiedAt(req)) !== null },
+      ),
+    });
+  },
+);
+paymentAdminRouter.post(
+  route(contract.rejectPosGatewayManualClose.path),
+  jsonBody,
+  reconcileRecord,
+  async (req, res) => {
+    res.json({
+      data: await posGatewayClose.rejectPosGatewayManualClose(
+        scope(req),
+        actor(req),
+        contract.rejectPosGatewayManualClose.params.parse(req.params),
+        contract.rejectPosGatewayManualClose.body.parse(req.body),
+      ),
+    });
   },
 );
 paymentAdminRouter.post(

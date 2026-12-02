@@ -168,7 +168,21 @@ export async function refundableBalance(
     chargeInUse +
     wfcPassInUse +
     (parkedEdge ?? paid);
-  const cap = paid > held ? paid - held : 0n;
+  const baseCap = paid > held ? paid - held : 0n;
+  // legend-e20gv: money finance already paid the guest by transfer for a POS
+  // refund part of this intent (an approved manual close) is no longer ours to
+  // refund again. It takes the room the intent still has; it never lowers the
+  // cap below what refunds already reserved (their approval is not blocked).
+  const manual = await tx.execute(sql`
+    SELECT coalesce(sum(amount_idr), 0)::text AS amount
+      FROM pos_gateway_manual_closes
+     WHERE tenant_id = ${intent.tenantId}
+       AND payment_intent_id = ${intent.id}::uuid
+       AND status = 'approved'
+  `);
+  const manualClosed = BigInt(String(manual.rows[0]?.amount ?? "0"));
+  const room = baseCap > reserved ? baseCap - reserved : 0n;
+  const cap = baseCap - (manualClosed < room ? manualClosed : room);
   return {
     cap,
     reserved,

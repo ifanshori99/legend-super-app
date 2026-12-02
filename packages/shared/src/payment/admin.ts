@@ -410,6 +410,65 @@ export type PosGatewayRefundFollowupView = z.infer<
 >;
 
 /**
+ * legend-e20gv: finance marks one owed gateway part of a POS refund as paid
+ * back by hand. Two steps by two people (`payment.reconcile`): one proposes,
+ * another approves; only an approved mark leaves the part out of the follow-up
+ * list and writes the journal. Transfer only (cash needs a till shift: not
+ * supported yet, refused with 422). `cap_shortfall` also needs the finance
+ * confirmation flag.
+ */
+export const posGatewayManualCloseStatusSchema = z.enum([
+  "proposed",
+  "approved",
+  "rejected",
+]);
+export type PosGatewayManualCloseStatus = z.infer<
+  typeof posGatewayManualCloseStatusSchema
+>;
+export const posGatewayManualCloseViewSchema = z.strictObject({
+  id: uuidSchema,
+  posRefundId: uuidSchema,
+  outletId: outletIdSchema,
+  /** Null for a `no_intent` part. */
+  paymentIntentId: uuidSchema.nullable(),
+  source: posGatewayRefundFollowupReasonSchema,
+  amountIdr: positiveIdr,
+  method: z.literal("transfer"),
+  note: z.string().max(500),
+  /** Optional proof: the transfer reference. */
+  reference: z.string().max(100).nullable(),
+  financeConfirmed: z.boolean(),
+  status: posGatewayManualCloseStatusSchema,
+  proposedBy: uuidSchema,
+  proposedAt: isoDateTimeSchema,
+  decidedBy: uuidSchema.nullable(),
+  decidedAt: isoDateTimeSchema.nullable(),
+  rejectReason: z.string().max(500).nullable(),
+  /** The account the journal debited, set on approval. */
+  debitAccount: z.enum(["customer_deposit", "gateway_clearing"]).nullable(),
+});
+export type PosGatewayManualCloseView = z.infer<
+  typeof posGatewayManualCloseViewSchema
+>;
+export const proposePosGatewayManualCloseInputSchema = clientInputSchema({
+  idempotencyKey: idempotencyKeySchema,
+  posRefundId: uuidSchema,
+  /** The intent of the owed part; null for the `no_intent` part. */
+  paymentIntentId: uuidSchema.nullable(),
+  amountIdr: positiveIdr,
+  /** `cash` is refused (422): a till payout needs a shift, not built yet. */
+  method: z.enum(["transfer", "cash"]),
+  note: z.string().trim().min(10).max(500),
+  reference: z.string().trim().min(3).max(100).optional(),
+  /** Finance confirmed the guest is still owed; required for `cap_shortfall`. */
+  financeConfirmed: z.boolean().default(false),
+});
+export type ProposePosGatewayManualCloseInput = z.infer<
+  typeof proposePosGatewayManualCloseInputSchema
+>;
+const posGatewayManualCloseParams = z.strictObject({ closeId: uuidSchema });
+
+/**
  * Refund writes are idempotent by (tenant, idempotencyKey) (contracts.md
  * "Idempotent mutations"): a retry or double click returns the first result,
  * the same key with a different body fails IDEMPOTENCY_KEY_REUSED (409).
@@ -1216,6 +1275,39 @@ export const listPosGatewayRefundFollowups = defineEndpoint({
   path: `${ADMIN}/refunds/follow-ups/pos-gateway`,
   query: cursorPageQuerySchema.extend(outletFilter),
   response: cursorPageSchema(posGatewayRefundFollowupViewSchema),
+});
+/** Proposals to close owed POS gateway parts by hand (legend-e20gv), newest first. */
+export const listPosGatewayManualCloses = defineEndpoint({
+  method: "GET",
+  path: `${ADMIN}/refunds/follow-ups/pos-gateway/manual-closes`,
+  query: cursorPageQuerySchema.extend({
+    ...outletFilter,
+    status: posGatewayManualCloseStatusSchema.optional(),
+  }),
+  response: cursorPageSchema(posGatewayManualCloseViewSchema),
+});
+/** Proposes closing an owed part as paid back by transfer (needs another person's approval). */
+export const proposePosGatewayManualClose = defineEndpoint({
+  method: "POST",
+  path: `${ADMIN}/refunds/follow-ups/pos-gateway/manual-closes`,
+  body: proposePosGatewayManualCloseInputSchema,
+  response: dataResponseSchema(posGatewayManualCloseViewSchema),
+});
+/** Approves a proposal (never the proposer): books the journal, the part leaves the list. */
+export const approvePosGatewayManualClose = defineEndpoint({
+  method: "POST",
+  path: `${ADMIN}/refunds/follow-ups/pos-gateway/manual-closes/:closeId/approve`,
+  params: posGatewayManualCloseParams,
+  body: approveRefundInputSchema,
+  response: dataResponseSchema(posGatewayManualCloseViewSchema),
+});
+/** Rejects a proposal (the proposer or another reconciler): the part stays listed. */
+export const rejectPosGatewayManualClose = defineEndpoint({
+  method: "POST",
+  path: `${ADMIN}/refunds/follow-ups/pos-gateway/manual-closes/:closeId/reject`,
+  params: posGatewayManualCloseParams,
+  body: rejectRefundInputSchema,
+  response: dataResponseSchema(posGatewayManualCloseViewSchema),
 });
 /**
  * PRD "Refund": any refund above zero needs approval, so the new refund starts

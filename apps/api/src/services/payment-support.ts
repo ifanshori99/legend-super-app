@@ -139,6 +139,7 @@ export async function appendPaymentEvent(
       | "payment.refund_requested"
       | "payment.refunded"
       | "payment.provider_refunded"
+      | "payment.pos_gateway_manual_refunded"
       | "payment.expired"
       | "payment.failed"
       | "payment_route.updated"

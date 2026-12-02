@@ -53,6 +53,8 @@ export * from "./facility-pos-ticket";
 
 // WFC min-spend reminder outbox for guests without an account (legend-qr3sd).
 export * from "./wfc-credit";
+// legend-e20gv: POS refund gateway part marked as paid back by hand.
+export * from "./pos-gateway-manual-close";
 export * from "./wfc-guest-reminder";
 export * from "./wfc-membership";
 export * from "./hris";

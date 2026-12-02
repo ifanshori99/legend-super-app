@@ -394,6 +394,22 @@ export const defaultPostingRules: readonly PostingRule[] = Object.freeze([
       ["gateway_clearing", "credit", "amountIdr"],
     ],
   ),
+  // legend-e20gv: the gateway part of a POS refund finance paid back by hand
+  // (bank transfer, two people). `order.refunded` already credited the part to
+  // customer_deposit (owed to the guest, receipt booked) or to gateway_clearing
+  // (no intent, no receipt that will book); the transfer clears the same
+  // account out of the bank. Exactly one of the two debit amounts is filled.
+  rule(
+    { event: "payment.pos_gateway_manual_refunded" },
+    "refund",
+    "Refund bagian gateway POS dibayar manual (transfer bank)",
+    `${AUTO}; ORD-09; §3.13 Orkestrasi Pembayaran`,
+    [
+      ["customer_deposit", "debit", "depositIdr"],
+      ["gateway_clearing", "debit", "clearingIdr"],
+      ["bank", "credit", "amountIdr"],
+    ],
+  ),
   rule(
     { event: "reservation.cancelled" },
     "customer_deposit",

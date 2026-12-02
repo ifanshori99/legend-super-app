@@ -3767,6 +3767,13 @@
       "when": 1796215904706,
       "tag": "0551_order_issue_charges_order_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 552,
+      "version": "7",
+      "when": 1796217820995,
+      "tag": "0552_pos_gateway_manual_close",
+      "breakpoints": true
     }
   ]
 }
