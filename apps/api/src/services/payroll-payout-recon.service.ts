@@ -672,7 +672,9 @@ async function readResolutions(
   )) {
     const operationId = text(row.operation_id);
     if (operationId !== null)
-      resolutions.get(String(row.item_id))?.withdrawnOperationIds.add(operationId);
+      resolutions
+        .get(String(row.item_id))
+        ?.withdrawnOperationIds.add(operationId);
   }
   // The standing proposal is the newest one by txid (payroll_payout_attestations
   // .txid is txid_current() at the write, 0503), not by attested_at: that is
