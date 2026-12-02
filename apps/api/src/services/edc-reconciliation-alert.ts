@@ -324,8 +324,8 @@ type MissingSettlementGroup = {
  * outlet imported a settlement since the sale (the bank did not list it) or
  * did not (the settlement is not imported yet). One alert per (outlet, due
  * day, text, set of sales) and each sale is alerted once ever (a marker row
- * written with the alert; alerts that predate the markers are read from their
- * payload): a rerun is a no-op, a new late sale alerts alone.
+ * written with the alert; this alarm never shipped before the markers, so no
+ * older alerts need reading): a rerun is a no-op, a new late sale alerts alone.
  * The H+1 cut is the database clock. Alert only: no money, tender or flag
  * changes. Never throws.
  */
@@ -383,12 +383,6 @@ export async function alertEcrApprovedWithoutSettlement(
                 AND n.source_event_id = md5(concat_ws(':', ${ECR_MISSING_SALE_EVENT}::text,
                                                      e.tenant_id::text, e.id::text))::uuid
             )
-            AND NOT EXISTS (
-              SELECT 1 FROM notification_outbox n
-              WHERE n.tenant_id = e.tenant_id
-                AND n.event_type = ${ECR_MISSING_EVENT}
-                AND n.payload->>'edcTransactionIds' LIKE '%' || e.id::text || '%'
-            )
         )
         , grouped AS (
           SELECT md5(concat_ws(':', ${ECR_MISSING_EVENT}::text, ${tenantId}::text,
@@ -421,7 +415,25 @@ export async function alertEcrApprovedWithoutSettlement(
   for (const group of groups) {
     const id = uuidToUlid(group.alert_uuid);
     try {
-      await withTenant(db, context, async (tx) => {
+      const sent = await withTenant(db, context, async (tx) => {
+        // Two workers can hold different sets ({s1} and {s1,s2}) with
+        // different group keys: serialize per outlet, then read the markers
+        // again. A set that changed under us is skipped, the next run builds
+        // the right one.
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`edc-ecr-missing:${tenantId}:${group.outlet_id}`}, 0))`,
+        );
+        const fresh = await tx.execute<{ n: number }>(sql`
+          SELECT count(*)::int AS n
+          FROM unnest(string_to_array(${group.sale_ids}, ',')) AS sale_id
+          WHERE NOT EXISTS (
+            SELECT 1 FROM notification_outbox o
+            WHERE o.tenant_id = ${tenantId}::uuid
+              AND o.source_event_id = md5(concat_ws(':', ${ECR_MISSING_SALE_EVENT}::text,
+                                                    ${tenantId}::text, sale_id))::uuid
+          )
+        `);
+        if (fresh.rows[0]?.n !== group.row_count) return false;
         await notifyOutletSupervisors(
           tx,
           context,
@@ -465,9 +477,12 @@ export async function alertEcrApprovedWithoutSettlement(
           FROM unnest(string_to_array(${group.sale_ids}, ',')) AS sale_id
           ON CONFLICT DO NOTHING
         `);
+        return true;
       });
-      result.shifts += 1;
-      result.rows += group.row_count;
+      if (sent) {
+        result.shifts += 1;
+        result.rows += group.row_count;
+      }
     } catch (err) {
       logger.warn(
         { err, tenantId, outletId: group.outlet_id },
