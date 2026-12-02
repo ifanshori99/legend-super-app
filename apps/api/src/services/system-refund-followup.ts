@@ -13,7 +13,9 @@ import {
   createUlid,
   decodeCursor,
   encodeCursor,
+  isoDateTimeSchema,
   outletIdSchema,
+  uuidSchema,
   uuidToUlid,
   type ScopedTenantContext,
 } from "@starter/shared/core";
@@ -351,6 +353,24 @@ export async function settleSystemRefundFailure(
 }
 
 /**
+ * A follow-up list cursor: `[createdAt or heldAt (ISO), id (uuid)]`. A cursor
+ * that does not decode or has other parts answers 422, never a database error.
+ */
+function parseFollowupCursor(cursor: string): [string, string] {
+  let key: ReturnType<typeof decodeCursor>;
+  try {
+    key = decodeCursor(cursor);
+  } catch {
+    throw new HttpError(422, "VALIDATION_ERROR", "Invalid cursor.");
+  }
+  const at = isoDateTimeSchema.safeParse(key[0]);
+  const id = uuidSchema.safeParse(key[1]);
+  if (key.length !== 2 || !at.success || !id.success)
+    throw new HttpError(422, "VALIDATION_ERROR", "Invalid cursor.");
+  return [at.data, id.data];
+}
+
+/**
  * Failed system refunds that still leave the guest owed money, newest first.
  * Derived on every read: the latest failed refund of a payment by a follow-up
  * requester, while the payment still has a refundable balance above zero
@@ -379,13 +399,9 @@ export async function listRefundFollowups(
       FOLLOWUP_ACTORS.map((name) => sql`${name}`),
       sql`, `,
     );
-    let after: [string, string] | null = null;
-    if (query.cursor) {
-      const [at, id] = decodeCursor(query.cursor);
-      if (typeof at !== "string" || typeof id !== "string")
-        throw new HttpError(422, "VALIDATION_ERROR", "Invalid cursor.");
-      after = [at, id];
-    }
+    let after: [string, string] | null = query.cursor
+      ? parseFollowupCursor(query.cursor)
+      : null;
     const found: { refund: Refund; remaining: bigint; attempts: number }[] = [];
     const batch = Math.max(query.limit + 1, 50);
     // Rows whose balance was computed this request; the cursor of the last one
@@ -538,6 +554,65 @@ export async function listRefundFollowups(
                   lastScanned.id,
                 ])
               : null,
+      },
+    };
+  });
+}
+
+/**
+ * legend-3yi4x: ORD-09 recovery refunds the guest is owed that are held by a
+ * refund hold and not filed (yet), newest first. `held_by_refund_hold`: waiting
+ * for finance to close the hold; `held_replay_failed`: the hold is closed but
+ * running the refund again failed (the worker sweep tries again). Derived on
+ * every read (see `heldIssues`): an issue drops out as soon as a refund is
+ * filed for it. Same read permission as the failed-refund list.
+ */
+export async function listHeldRecoveryFollowups(
+  context: ScopedTenantContext,
+  actor: string,
+  query: z.infer<typeof contract.listHeldRefundFollowups.query>,
+) {
+  return withTenant(db, context, async (tx) => {
+    await authorize(
+      tx,
+      context,
+      actor,
+      "payment.transaction.view",
+      query.outletId,
+    );
+    const after = query.cursor ? parseFollowupCursor(query.cursor) : null;
+    // Lazy import: import cycle (order-recovery-refund -> payment-refund.service
+    // -> this module).
+    const { heldIssues, MAX_HELD_LIST_SCAN } =
+      await import("./order-recovery-held.ts");
+    const rows = await heldIssues(tx, context.tenant.tenantId, {
+      ...(query.outletId ? { outletId: query.outletId } : {}),
+      after,
+      limit: Math.min(query.limit, MAX_HELD_LIST_SCAN) + 1,
+    });
+    const page = rows.slice(0, query.limit);
+    const last = page.at(-1);
+    return {
+      data: page.map((row) =>
+        contract.heldRefundFollowupViewSchema.parse({
+          orderIssueId: row.issueId,
+          orderId: uuidToUlid(row.orderId),
+          outletId: row.outletId,
+          reason: row.replayFailed
+            ? "held_replay_failed"
+            : "held_by_refund_hold",
+          wantedIdr: row.wantedIdr,
+          holdId: row.openHoldId ?? row.closedHoldId,
+          holdOpen: row.openHoldId !== null,
+          heldAt: row.heldAt.toISOString(),
+        }),
+      ),
+      meta: {
+        limit: query.limit,
+        nextCursor:
+          rows.length > query.limit && last
+            ? encodeCursor([last.heldAt.toISOString(), last.issueId])
+            : null,
       },
     };
   });

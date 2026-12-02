@@ -285,6 +285,19 @@ paymentAdminRouter.get(
     );
   },
 );
+paymentAdminRouter.get(
+  route(contract.listHeldRefundFollowups.path),
+  viewQuery,
+  async (req, res) => {
+    res.json(
+      await followups.listHeldRecoveryFollowups(
+        scope(req),
+        actor(req),
+        contract.listHeldRefundFollowups.query.parse(req.query),
+      ),
+    );
+  },
+);
 paymentAdminRouter.post(
   route(contract.createRefund.path),
   jsonBody,

@@ -186,6 +186,12 @@ export const paymentRefundFollowupMessages = {
     bodyParkedFund:
       "Dana tamu yang diparkir sebesar Rp {amount} belum kembali ke tamu. Sistem sudah mencoba mengembalikannya dan berhenti. Selesaikan dana ini lewat daftar dana parkir: kembalikan ke tamu atau tangani secara manual.",
   },
+  // Alarm when the refund of a failed order item, held by a refund hold, could
+  // not be run again after finance closed the hold (legend-3yi4x).
+  heldReplayAlarm: {
+    title: "Refund pesanan tertahan perlu dicek",
+    body: "Refund item pesanan yang ditahan hold refund gagal dijalankan ulang setelah hold ditutup. Tamu belum menerima uangnya. Sistem mencoba lagi otomatis; bila tetap tertahan, cek daftar tindak lanjut refund.",
+  },
   loadError: {
     title: "Daftar refund belum dapat dimuat",
     hint: "Periksa koneksi, lalu muat ulang. Status pengembalian belum dapat dipastikan dari layar ini.",

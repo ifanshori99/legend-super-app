@@ -19,6 +19,7 @@ import {
   businessDateSchema,
   outletIdSchema,
   tenantIdSchema,
+  ulidSchema,
   uuidSchema,
   cafeLegendFixtures,
 } from "../core/index.ts";
@@ -328,6 +329,43 @@ export const refundFollowupViewSchema = z.strictObject({
   blockedReason: refundFollowupBlockedReasonSchema,
 });
 export type RefundFollowupView = z.infer<typeof refundFollowupViewSchema>;
+
+/**
+ * legend-3yi4x: why an ORD-09 recovery refund of a resolved issue is not filed
+ * yet. `held_by_refund_hold`: an open refund hold of the order's payment kept
+ * the room back (filed again when finance closes the hold). `held_replay_failed`:
+ * the hold is closed but running the refund again failed (the sweeper tries
+ * again; a person looks at it when it keeps failing).
+ */
+export const heldRefundFollowupReasonSchema = z.enum([
+  "held_by_refund_hold",
+  "held_replay_failed",
+]);
+export type HeldRefundFollowupReason = z.infer<
+  typeof heldRefundFollowupReasonSchema
+>;
+
+/**
+ * An ORD-09 recovery refund the guest is owed that nothing live covers: held by
+ * a refund hold and not filed (yet). Derived, never stored: it leaves the list
+ * when a refund is filed for the issue (or the issue is rejected).
+ */
+export const heldRefundFollowupViewSchema = z.strictObject({
+  orderIssueId: uuidSchema,
+  orderId: ulidSchema,
+  outletId: outletIdSchema,
+  reason: heldRefundFollowupReasonSchema,
+  /** What the guest asked back; 0 when the held row did not record it. */
+  wantedIdr: nonnegativeIdr,
+  /** The open hold that keeps it back, else the hold closed last; null if none. */
+  holdId: uuidSchema.nullable(),
+  /** Whether that hold is still open. */
+  holdOpen: z.boolean(),
+  heldAt: isoDateTimeSchema,
+});
+export type HeldRefundFollowupView = z.infer<
+  typeof heldRefundFollowupViewSchema
+>;
 
 /**
  * Refund writes are idempotent by (tenant, idempotencyKey) (contracts.md
@@ -1122,6 +1160,13 @@ export const listRefundFollowups = defineEndpoint({
   path: `${ADMIN}/refunds/follow-ups`,
   query: cursorPageQuerySchema.extend(outletFilter),
   response: cursorPageSchema(refundFollowupViewSchema),
+});
+/** ORD-09 recovery refunds held by a refund hold, not filed yet (legend-3yi4x). */
+export const listHeldRefundFollowups = defineEndpoint({
+  method: "GET",
+  path: `${ADMIN}/refunds/follow-ups/held`,
+  query: cursorPageQuerySchema.extend(outletFilter),
+  response: cursorPageSchema(heldRefundFollowupViewSchema),
 });
 /**
  * PRD "Refund": any refund above zero needs approval, so the new refund starts
