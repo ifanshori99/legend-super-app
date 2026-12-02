@@ -1009,6 +1009,14 @@ async function earlierRefundTotals(
   return refunds.map((row) => row.amountIdr + (depositOf.get(row.id) ?? 0));
 }
 
+/** legend-zmtrl.22: the credit part of a sale is never paid back as money. */
+const wfcCreditRefundRefused = () =>
+  new HttpError(
+    409,
+    "REFUND_WFC_CREDIT_UNSUPPORTED",
+    "Transaksi ini sebagian dibayar dengan kredit WFC; refund hanya bisa sebesar bagian yang dibayar non-kredit (tunai, EDC, QRIS) yang belum direfund.",
+  );
+
 /** POST .../corrections/refund — linked refund against a paid sale (POS-04). */
 export async function refundPosOrder(
   context: ScopedTenantContext,
@@ -1077,30 +1085,30 @@ export async function refundPosOrder(
             "Transaksi ini dibayar dengan poin member; refund transaksi berpoin belum tersedia.",
           );
       }
-      // legend-zmtrl.12 W11: a WFC credit tender has no refund path after
-      // the sale closed either (only a void gives it back, the same day):
-      // refuse before anything is written so the credit never becomes money.
-      if (
-        tenders.some(
-          (tender) =>
-            tender.status === "captured" && tender.method === "wfc_credit",
-        )
-      )
-        throw new HttpError(
-          409,
-          "REFUND_WFC_CREDIT_UNSUPPORTED",
-          "Transaksi ini dibayar dengan kredit WFC; refund transaksi berkredit belum tersedia.",
-        );
+      // legend-zmtrl.22 W11: a WFC credit tender has no refund path after the
+      // sale closed (only a same-day void gives it back), so it never counts
+      // as money the guest paid in: only the non-credit part (cash, EDC, QR,
+      // deposit) can come back, capped like a points sale. A bill paid wholly
+      // with credit has nothing to return; a request above the non-credit
+      // room is refused below (409) before anything is written.
+      const wfcCreditPaid = tenders.some(
+        (tender) =>
+          tender.status === "captured" && tender.method === "wfc_credit",
+      );
       // 1272 V1 P3 2: an older points tender with no ledger row has no
       // return path either, so it never counts as money the guest paid in:
       // the refund can never pay out cash for the points part.
       const nonPointsPaid = tenders
         .filter(
           (tender) =>
-            tender.status === "captured" && tender.method !== "points",
+            tender.status === "captured" &&
+            tender.method !== "points" &&
+            tender.method !== "wfc_credit",
         )
         .reduce((sum, tender) => sum + Number(tender.amountIdr), 0);
       const paid = nonPointsPaid;
+      if (wfcCreditPaid && paid === 0 && Number(order.depositAppliedIdr) === 0)
+        throw wfcCreditRefundRefused();
       const posRefunded = refunds.reduce((sum, row) => sum + row.amountIdr, 0);
       const refunded = posRefunded;
       const depositRefunded =
@@ -1458,6 +1466,11 @@ export async function refundPosOrder(
           "VALIDATION_ERROR",
           "Refund DP harus menyebut item yang diretur.",
         );
+      // legend-zmtrl.22: on a credit sale the cash back is held to the
+      // non-credit room (what was paid in other tenders less what already went
+      // back): a clear 409, never a payout of the credit.
+      if (wfcCreditPaid && !goodsReturnOnly && payout > roomIdr)
+        throw wfcCreditRefundRefused();
       if (!goodsReturnOnly)
         assertRefundWithinPaid(
           idr(paid),
@@ -1564,8 +1577,12 @@ export async function refundPosOrder(
       const lines: PosRefundLineRow[] = goodsReturnOnly
         ? []
         : refundLinesByTender(
-            // 1272 V1 P3 2: the payout never lands on an older points tender.
-            tenders.filter((tender) => tender.method !== "points"),
+            // 1272 V1 P3 2: the payout never lands on an older points tender,
+            // nor on a WFC credit tender (credit never becomes money).
+            tenders.filter(
+              (tender) =>
+                tender.method !== "points" && tender.method !== "wfc_credit",
+            ),
             refunds,
             payout,
           );
