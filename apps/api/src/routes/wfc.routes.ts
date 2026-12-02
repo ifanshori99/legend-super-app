@@ -15,6 +15,7 @@ import { getMemberScope, requireMember } from "../middleware/member.ts";
 import { requireTrustedOrigin } from "../middleware/origin.ts";
 import { requireTenantContext } from "../middleware/tenant.ts";
 import * as monthly from "../services/wfc-membership.service.ts";
+import * as refund from "../services/wfc-refund.service.ts";
 import * as sale from "../services/wfc-sale.service.ts";
 
 export const wfcRouter = Router();
@@ -78,6 +79,21 @@ wfcRouter.post(
   async (req, res) => {
     res.json({
       data: await sale.refreshWfcPayment(
+        getMemberScope(req),
+        claimIdOf(req.params),
+      ),
+    });
+  },
+);
+
+// W3: the member cancels a pass (full refund until 24 hours before it starts).
+wfcRouter.post(
+  "/claims/:claimId/cancel",
+  ...base,
+  requireMember(),
+  async (req, res) => {
+    res.json({
+      data: await refund.cancelMyWfcClaim(
         getMemberScope(req),
         claimIdOf(req.params),
       ),

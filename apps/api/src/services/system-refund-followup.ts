@@ -51,8 +51,11 @@ export const MAX_SYSTEM_REFUND_REFILE_ATTEMPTS = 3;
 /** Most rows whose balance one list request computes (cost bound per call). */
 export const MAX_FOLLOWUP_SCAN = 500;
 
-/** Requesters whose failed refunds are filed again or followed up. */
-const FOLLOWUP_ACTORS = ["system:facility", "system:qr"] as const;
+/**
+ * Requesters whose failed refunds are filed again or followed up. `system:wfc`
+ * (brief 1270 W3 review P2, CTO): followed up only; no WFC path files again.
+ */
+const FOLLOWUP_ACTORS = ["system:facility", "system:qr", "system:wfc"] as const;
 
 /**
  * Failures a new request can fix: an expired approval and an approver who lost

@@ -1,12 +1,14 @@
-// Paid WFC admin routes (brief 1270 cards W1 and W1b): seats, hourly quota,
-// product split and switch, business settings proposals. Configuration only;
-// nothing here sells a seat or takes money.
+// Paid WFC admin routes (brief 1270 cards W1, W1b and W3): seats, hourly
+// quota, product split and switch, business settings proposals, and the
+// outlet's cancellation of a pass (W3: files the full refund request, which a
+// person approves in the refund inbox). Nothing here sells a seat.
 // Mounted under `facilityRouter` at `/wfc` (after its requireAuth /
 // requireTrustedOrigin / requireTenantContext), so the paths here are relative
 // to /api/facility/wfc.
 //
-// Gates: seat list `facility.booth.operate`; seats, quota and product split
-// `facility.config.manage`; settings and product switch `wfc.policy.manage`.
+// Gates: seat list `facility.booth.operate`; seats, quota, product split and
+// the outlet's cancellation of a pass (W3) `facility.config.manage`; settings
+// and product switch `wfc.policy.manage`.
 // `requireMenuPermission` checks reach; every service re-checks the permission
 // on the row's own outlet (TEN-03). Bodies are parsed by the services with the
 // strict shared schemas (an unknown field is a 400). A settings version is
@@ -19,6 +21,7 @@ import {
   getScopedTenantContext,
   requireMenuPermission,
 } from "../middleware/permissions.ts";
+import * as refund from "../services/wfc-refund.service.ts";
 import * as seats from "../services/wfc-seat.service.ts";
 import * as settings from "../services/wfc-settings.service.ts";
 
@@ -120,6 +123,25 @@ wfcAdminRouter.put(
         getScopedTenantContext(req),
         getAuth(req).user.id,
         { ...req.body, productId: req.params.productId },
+      ),
+    });
+  },
+);
+
+// ------------------------------------------------------------------ claims
+
+// W3: the outlet cancels a pass before it starts (full refund, approved in
+// the refund inbox). The service re-checks the permission on the claim's outlet.
+wfcAdminRouter.post(
+  "/claims/:claimId/cancel",
+  manage,
+  jsonBody,
+  async (req, res) => {
+    res.json({
+      data: await refund.cancelWfcClaimByOutlet(
+        getScopedTenantContext(req),
+        getAuth(req).user.id,
+        { ...req.body, claimId: req.params.claimId },
       ),
     });
   },

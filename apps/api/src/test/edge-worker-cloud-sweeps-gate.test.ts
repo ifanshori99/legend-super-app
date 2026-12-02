@@ -64,6 +64,13 @@ describe("legend-647 cloud-owned data sweeps never run on the edge", () => {
     );
   });
 
+  it("records WFC refunds only in the cloud (brief 1270 W3)", () => {
+    expect(source.match(/handleWfcRefundEvent\(/g)).toHaveLength(1);
+    expect(source).toMatch(
+      /event\.name === "payment\.provider_refunded"\)\s*&&\s*sweepsCloudOwnedData\s*\)\s*await handleWfcRefundEvent\(/,
+    );
+  });
+
   it("does not gate releaseExpiredSlotHolds (facility is served on the edge)", () => {
     expect(source.match(/releaseExpiredSlotHolds\(/g)).not.toBeNull();
     // The gate must not open directly around the slot-hold release.

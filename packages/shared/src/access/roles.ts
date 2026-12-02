@@ -209,6 +209,7 @@ const templates: readonly RoleTemplate[] = [
       "facility.booth.operate",
       "facility.emergency.respond",
       "facility.emergency.resolve",
+      "wfc.policy.manage",
       "hr.employee.view",
       "hr.attendance.manage",
       "hr.attendance_correction.approve",
