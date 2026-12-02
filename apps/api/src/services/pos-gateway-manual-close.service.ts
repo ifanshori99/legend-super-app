@@ -593,6 +593,28 @@ async function payFromShift(
   if (amountIdr > (await liveExpectedCashIdr(tx, shift))) throw drawerShort;
   const userId = userIdSchema.parse(actor);
   const outletId = outletIdSchema.parse(close.outletId);
+  // The key of the close may be held by a cash movement that is not this
+  // close's (recorded by hand with the same key, on this or another shift):
+  // refuse, never pay a second time. Looked up across shifts, because the
+  // unique key of cash_movements only covers one shift.
+  const keyTaken = conflict(
+    "POS_GATEWAY_CLOSE_KEY_TAKEN",
+    "This refund's cash key is already used by another cash movement; ask support.",
+  );
+  const closeKey = `pos-gateway-close:${close.id}`;
+  const [held] = await tx
+    .select({ id: cashMovements.id })
+    .from(cashMovements)
+    .where(
+      and(
+        eq(cashMovements.tenantId, tenantId),
+        eq(cashMovements.idempotencyKey, closeKey),
+        // Literal predicate so the partial index applies (same result).
+        sql`${cashMovements.idempotencyKey} LIKE 'pos-gateway-close:%'`,
+      ),
+    )
+    .limit(1);
+  if (held) throw keyTaken;
   const [movement] = await tx
     .insert(cashMovements)
     .values({
@@ -606,7 +628,7 @@ async function payFromShift(
       recordedAt: now,
       approvedBy: null,
       needsApproval: false,
-      idempotencyKey: `pos-gateway-close:${close.id}`,
+      idempotencyKey: closeKey,
       requestFingerprint: shiftFingerprint({
         op: "pos_gateway_close.cash",
         outletId,
@@ -615,8 +637,10 @@ async function payFromShift(
         body: { closeId: close.id },
       }),
     })
+    .onConflictDoNothing()
     .returning();
-  if (!movement) throw new Error("Cash movement insert returned no row");
+  // Lost a race on the same key and shift: the other movement stands.
+  if (!movement) throw keyTaken;
   const caller: ShiftCaller = { userId, deviceId: null };
   await auditShift(
     tx,

@@ -441,7 +441,20 @@ type CloseSeed = {
   debit: "customer_deposit" | "gateway_clearing";
   status?: "approved" | "proposed" | "rejected";
   /** legend-7hgg2: a cash close holds the shift and the cash_out that paid it. */
-  cash?: { shiftId: string; cashMovementId: string };
+  cash?: {
+    shiftId: string;
+    cashMovementId: string;
+    /** legend-dfkgi: what the cash_out row differs in (the default is the faithful one). */
+    movement?: Partial<{
+      type: string;
+      outletId: string;
+      amountIdr: number;
+      key: string;
+      shiftId: string;
+    }>;
+    /** legend-dfkgi: leave the cash_out row out altogether. */
+    noMovement?: boolean;
+  };
 };
 
 /** A close row as the service leaves it (FKs off: only the books are tested). */
@@ -450,6 +463,29 @@ async function seedClose(world: World, seed: CloseSeed): Promise<string> {
   const status = seed.status ?? "approved";
   await asTenant(world.tenant, async (client) => {
     await client.query("SET LOCAL session_replication_role = replica");
+    if (seed.cash && !seed.cash.noMovement) {
+      // legend-dfkgi: the drawer movement that paid the close (the books look
+      // at it, never only at the ids on the close row).
+      const m = seed.cash.movement ?? {};
+      await client.query(
+        `INSERT INTO cash_movements
+           (id, tenant_id, outlet_id, shift_id, type, amount_idr, reason_note, recorded_by,
+            recorded_at, needs_approval, idempotency_key, request_fingerprint)
+         VALUES ($1, $2, $3, $4, $5, $6, 'Refund gateway POS dibayar tunai (tanda manual)',
+                 'approver-user', $7, false, $8, $9)`,
+        [
+          seed.cash.cashMovementId,
+          world.tenant.id,
+          m.outletId ?? world.outletId,
+          m.shiftId ?? seed.cash.shiftId,
+          m.type ?? "cash_out",
+          m.amountIdr ?? seed.amountIdr,
+          APPROVED,
+          m.key ?? `pos-gateway-close:${id}`,
+          "e".repeat(64),
+        ],
+      );
+    }
     await client.query(
       `INSERT INTO pos_gateway_manual_closes
          (id, tenant_id, outlet_id, pos_refund_id, payment_intent_id, source, amount_idr, method,
@@ -787,5 +823,74 @@ describe("legend-7hgg2 the journal of an approved CASH manual close", () => {
     expect(await journalCount(world)).toBe(count);
     await post(world, manualRefunded(world, closeId, seed));
     expect(await journalCount(world)).toBe(count + 1);
+  });
+
+  it("dfkgi-j-04 the cash_out behind the close must be its own: a missing, other-type, other-outlet, other-amount, other-key or other-shift movement books nothing", async () => {
+    const posRefundId = randomUUID();
+    const world = await makeWorld(await makeTenant());
+    await postPosRefundJournal(world, posRefundId, {
+      depositIdr: 0,
+      clearingIdr: PART,
+    });
+    const base = {
+      posRefundId,
+      intentId: null,
+      amountIdr: PART,
+      debit: "gateway_clearing",
+    } as const;
+    const count = await journalCount(world);
+    const variants: NonNullable<CloseSeed["cash"]>[] = [
+      { ...cashOf(), noMovement: true },
+      { ...cashOf(), movement: { type: "cash_in" } },
+      { ...cashOf(), movement: { type: "drop" } },
+      { ...cashOf(), movement: { outletId: randomUUID() } },
+      { ...cashOf(), movement: { amountIdr: PART - 1 } },
+      { ...cashOf(), movement: { amountIdr: PART + 1 } },
+      { ...cashOf(), movement: { key: `pos-gateway-close:${randomUUID()}` } },
+      { ...cashOf(), movement: { key: "manual-charge-refund:x" } },
+      { ...cashOf(), movement: { shiftId: randomUUID() } },
+    ];
+    for (const cash of variants) {
+      const seed: CloseSeed = { ...base, cash };
+      const closeId = await seedClose(world, seed);
+      const result = await deliver(
+        world.tenant,
+        manualRefunded(world, closeId, seed),
+      );
+      expect(result.status, JSON.stringify(cash)).toBe("parked");
+    }
+    expect(await journalCount(world)).toBe(count);
+    // The faithful one books (the guard does not shut the door on the real thing).
+    const good: CloseSeed = { ...base, cash: cashOf() };
+    const goodId = await seedClose(world, good);
+    await post(world, manualRefunded(world, goodId, good));
+    expect(await journalCount(world)).toBe(count + 1);
+  });
+
+  it("dfkgi-j-05 a replayed approval (the event twice, under different event ids) books the cash once", async () => {
+    const world = await makeWorld(await makeTenant());
+    const posRefundId = randomUUID();
+    await postPosRefundJournal(world, posRefundId, {
+      depositIdr: 0,
+      clearingIdr: PART,
+    });
+    const seed: CloseSeed = {
+      posRefundId,
+      intentId: null,
+      amountIdr: PART,
+      debit: "gateway_clearing",
+      cash: cashOf(),
+    };
+    const closeId = await seedClose(world, seed);
+    const count = await journalCount(world);
+    const cashBefore = await balanceOf(world, "cash_on_hand");
+    await post(world, manualRefunded(world, closeId, seed));
+    const again = await deliver(
+      world.tenant,
+      manualRefunded(world, closeId, seed),
+    );
+    expect(again.status).toBe("already_posted");
+    expect(await journalCount(world)).toBe(count + 1);
+    expect(await balanceOf(world, "cash_on_hand")).toBe(cashBefore - PART);
   });
 });

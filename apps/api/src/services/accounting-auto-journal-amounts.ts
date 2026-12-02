@@ -3479,6 +3479,42 @@ export async function autoJournalFactOf(
         throw new AutoJournalPayloadInvalid(
           "Manual close of the event is not approved or differs from it",
         );
+      // legend-dfkgi (pattern of 985): the cash leaves the books only with the
+      // drawer movement that really paid it: a cash_out of this outlet and
+      // shift, for this amount, under the key of this very close.
+      if (method === "cash") {
+        const movementId = close.cashMovementId;
+        if (movementId === null)
+          throw new AutoJournalPayloadInvalid(
+            "A cash close without its cash movement never books",
+          );
+        const [movement] = await tx
+          .select({
+            type: cashMovements.type,
+            outletId: cashMovements.outletId,
+            shiftId: cashMovements.shiftId,
+            amountIdr: cashMovements.amountIdr,
+            idempotencyKey: cashMovements.idempotencyKey,
+          })
+          .from(cashMovements)
+          .where(
+            and(
+              eq(cashMovements.tenantId, tenantId),
+              eq(cashMovements.id, movementId),
+            ),
+          );
+        if (
+          !movement ||
+          movement.type !== "cash_out" ||
+          movement.outletId !== stored.outletId ||
+          movement.shiftId !== close.shiftId ||
+          Number(movement.amountIdr) !== p.amountIdr ||
+          movement.idempotencyKey !== `pos-gateway-close:${close.id}`
+        )
+          throw new AutoJournalPayloadInvalid(
+            "Cash movement of the event is not the cash_out of its manual close",
+          );
+      }
       // The transfer clears what the POS refund journal credited: that journal
       // stands first (a payout never books against nothing).
       const refundState = await backingStateOf(tx, tenantId, {

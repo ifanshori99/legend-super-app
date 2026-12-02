@@ -130,6 +130,17 @@ export const posGatewayManualCloses = pgTable(
       columns: [table.tenantId, table.cashMovementId],
       foreignColumns: [cashMovements.tenantId, cashMovements.id],
     }),
+    // legend-dfkgi: the shift of an approved cash close is the shift of its
+    // own cash_out (a NULL part, a transfer or an open proposal, is not checked).
+    foreignKey({
+      name: "pos_gateway_manual_closes_cash_movement_shift_fk",
+      columns: [table.tenantId, table.cashMovementId, table.shiftId],
+      foreignColumns: [
+        cashMovements.tenantId,
+        cashMovements.id,
+        cashMovements.shiftId,
+      ],
+    }),
     foreignKey({
       name: "pos_gateway_manual_closes_outlet_fk",
       columns: [table.tenantId, table.outletId],

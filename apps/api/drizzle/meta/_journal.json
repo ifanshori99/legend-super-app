@@ -3781,6 +3781,13 @@
       "when": 1796219734962,
       "tag": "0553_pos_gateway_manual_close_cash",
       "breakpoints": true
+    },
+    {
+      "idx": 554,
+      "version": "7",
+      "when": 1796221394573,
+      "tag": "0554_pos_gateway_manual_close_shift_pin",
+      "breakpoints": true
     }
   ]
 }
