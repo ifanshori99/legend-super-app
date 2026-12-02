@@ -181,8 +181,7 @@ export async function withdrawResolutionProposal(
       before: { status: row.status },
       after: {
         status: row.status,
-        by: row.resolvedBy,
-        operationId: standing.get(row.id) ?? null,
+        proposeRef: standing.get(row.id) ?? null,
       },
     });
 

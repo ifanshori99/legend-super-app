@@ -175,7 +175,7 @@ async function runRecon() {
 const itemOf = async (itemId: string) =>
   (
     await W.rowsOf(
-      `SELECT status FROM payroll_disbursement_items WHERE tenant_id = $1 AND id = $2`,
+      `SELECT status, resolution_evidence_key FROM payroll_disbursement_items WHERE tenant_id = $1 AND id = $2`,
       [W.tenantId, itemId],
     )
   )[0]!;
@@ -629,7 +629,7 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
     });
   });
 
-  it("[legend-5p09a-withdrawn-revived] A proposes and withdraws, nobody proposes again, the owner writes A's proposal back on the item: flagged attestation_count, also after B approves", async () => {
+  it("[legend-5p09a-withdrawn-revived] A proposes and withdraws, nobody proposes again, the owner writes A's proposal back on the item: flagged attestation_count (the approve is refused by the database)", async () => {
     const w = await exportedBatch();
     const evidenceA = uploadEvidence(w.batchId, "bukti-usulan-a.pdf");
     await W.resolve(w.batchId, [w.itemId], "failed", APP, evidenceA);
@@ -654,10 +654,13 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
     await expectFlagged(w.itemId, "revived proposal", {
       reason: "attestation_count",
     });
-    await W.resolve(w.batchId, [w.itemId], "failed", APP3, evidenceA);
-    expect((await itemOf(w.itemId)).status, "premise: failed").toBe("failed");
+    // The database already refuses to approve it (PAYOUT-71); the item then
+    // stays flagged on the next night run.
+    await expect(
+      W.resolve(w.batchId, [w.itemId], "failed", APP3, evidenceA),
+    ).rejects.toThrow();
     await runRecon();
-    await expectFlagged(w.itemId, "revived proposal approved", {
+    await expectFlagged(w.itemId, "revived proposal after a refused approve", {
       reason: "attestation_count",
     });
   });

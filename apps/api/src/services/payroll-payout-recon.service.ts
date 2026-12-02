@@ -664,7 +664,7 @@ async function readResolutions(
   for (const row of rowsOf(
     await tx.execute(sql`
       SELECT al.event->>'objectId' AS item_id,
-             al.event #>> '{maskedChanges,after,operationId}' AS operation_id
+             al.event #>> '{maskedChanges,after,proposeRef}' AS operation_id
         FROM audit_logs al
        WHERE al.tenant_id = ${tenantId}::uuid
          AND al.event->>'action' = 'payroll.disbursement.manual_resolve_item_withdrawn'

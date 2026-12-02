@@ -324,6 +324,7 @@ const PAYOUT_AUDIT_SAFE_FIELDS = [
   "kind",
   "settleNetIdr",
   "journalEntryId",
+  "proposeRef",
 ] as const;
 
 /**
