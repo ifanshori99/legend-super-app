@@ -7,8 +7,11 @@
 -- nightly recon flags an item whose standing proposal was withdrawn and that
 -- holds a proposal again (5p09a), but until it ran, app.payout_resolve_approve
 -- still found the old propose attestation + grant (PAYOUT-71) and freed the slip.
--- 1. app.payout_proposal_withdrawn(tenant, item, operation): true when the
+-- 1. app.payout_proposal_withdrawn(tenant, item, operation, since): true when the
 --    tenant has a withdrawn audit row for that item naming that operation. A
+--    withdrawal comes after the propose step, so only audit rows from one day
+--    before the step (since = its attested_at; the day absorbs a stepped-back
+--    clock) are read: the (tenant_id, created_at) index is used. A
 --    SECURITY DEFINER read of audit_logs owned by the migrator, EXECUTE for
 --    legend_payout only (the payout role has no table right on audit_logs), it
 --    returns one boolean and filters the tenant itself.
@@ -22,21 +25,24 @@
 -- Limit: audit_logs is retained for 2 years (audit_2y); after that the trace of a
 -- withdrawal is gone and this check no longer sees it (the recon then has no
 -- trace either).
-CREATE OR REPLACE FUNCTION app.payout_proposal_withdrawn(p_tenant uuid, p_item uuid, p_operation text)
+DROP FUNCTION IF EXISTS app.payout_proposal_withdrawn(uuid, uuid, text);
+--> statement-breakpoint
+CREATE FUNCTION app.payout_proposal_withdrawn(p_tenant uuid, p_item uuid, p_operation text, p_since timestamptz)
 RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT EXISTS (
     SELECT 1
       FROM public.audit_logs al
      WHERE al.tenant_id = p_tenant
+       AND al.created_at >= p_since - interval '1 day'
        AND al.event->>'action' = 'payroll.disbursement.manual_resolve_item_withdrawn'
        AND al.event->>'objectId' = p_item::text
        AND al.event #>> '{maskedChanges,after,proposeRef}' = p_operation)
 $$;
 --> statement-breakpoint
-REVOKE ALL ON FUNCTION app.payout_proposal_withdrawn(uuid, uuid, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.payout_proposal_withdrawn(uuid, uuid, text, timestamptz) FROM PUBLIC;
 --> statement-breakpoint
-GRANT EXECUTE ON FUNCTION app.payout_proposal_withdrawn(uuid, uuid, text) TO legend_payout;
+GRANT EXECUTE ON FUNCTION app.payout_proposal_withdrawn(uuid, uuid, text, timestamptz) TO legend_payout;
 --> statement-breakpoint
 GRANT legend_payout TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
 --> statement-breakpoint
@@ -158,7 +164,7 @@ BEGIN
             AND i.id = ANY (a.item_ids)
             AND gr.detail = i.resolution_outcome
             -- (0uroq) and the propose step is not one a withdrawal took back
-            AND NOT app.payout_proposal_withdrawn(v_tenant, i.id, a.operation_id::text))
+            AND NOT app.payout_proposal_withdrawn(v_tenant, i.id, a.operation_id::text, a.attested_at))
   ) THEN
     RAISE EXCEPTION 'PAYOUT-71: the first step of this resolution has no grant; propose it again'
       USING ERRCODE = '23514';
@@ -192,7 +198,6 @@ BEGIN
     p_key, NULL, v_grant, v_assertion);
   RETURN v_n;
 END $$;
---> statement-breakpoint
 --> statement-breakpoint
 
 RESET ROLE;
