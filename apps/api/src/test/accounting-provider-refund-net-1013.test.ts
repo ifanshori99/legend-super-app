@@ -1431,3 +1431,174 @@ describe("1013 a provider refund reaches the books", () => {
     }
   });
 });
+
+// legend-1b4g7 + legend-mz37z (brief 1277, tier K): a provider refund waits on
+// the receipt of its intent like a sale or a payout. A receipt dead-lettered
+// past the 3 day bound parks it non-retryable instead of letting it wait for
+// ever (the v9bfj pattern), and the bound is judged on the DB clock, never on
+// the application clock (a skewed app clock must not move the park).
+describe("1277 a provider refund behind a dead-lettered receipt", () => {
+  /** payment.paid of the intent is dead-lettered `ageDays` ago (DB clock). */
+  async function deadLetter(
+    world: World,
+    outboxId: string,
+    ageDays: number,
+  ): Promise<void> {
+    await owner.query(
+      `UPDATE domain_event_outbox
+          SET dispatch_state = 'dead',
+              dead_lettered_at = now() - make_interval(days => $3)
+        WHERE tenant_id = $1 AND id = $2`,
+      [world.tenant.id, outboxId, ageDays],
+    );
+  }
+
+  async function markDelivered(world: World, outboxId: string): Promise<void> {
+    await owner.query(
+      "UPDATE domain_event_outbox SET status = 'delivered', delivered_at = now() WHERE tenant_id = $1 AND id = $2",
+      [world.tenant.id, outboxId],
+    );
+  }
+
+  async function parkedOf(world: World, code: string) {
+    const { rows } = await owner.query<{
+      retryable: boolean;
+      event_name: string;
+    }>(
+      `SELECT retryable, event_name FROM auto_journal_parked
+        WHERE tenant_id = $1 AND error_code = $2`,
+      [world.tenant.id, code],
+    );
+    return rows;
+  }
+
+  const DEAD = {
+    status: "parked",
+    code: "AUTO_JOURNAL_RECEIPT_DEAD_LETTERED",
+    retryable: false,
+  } as const;
+  const PENDING = {
+    status: "parked",
+    code: "AUTO_JOURNAL_RECEIPT_PENDING",
+    retryable: true,
+  } as const;
+
+  /** A provider refund of 10.000 behind a dead-lettered receipt. */
+  async function setup(ageDays: number) {
+    const world = await makeWorld(await makeTenant());
+    const intentId = await seedIntent(world, 100_000);
+    const outboxId = await seedUndeliveredPaid(world, intentId, 100_000);
+    await deadLetter(world, outboxId, ageDays);
+    const row = await seedProviderRefund(world, intentId, 10_000, AFTER_PAID);
+    const event = providerRefunded(world, row, intentId, 10_000, {
+      refundedAt: AFTER_PAID,
+    });
+    return { world, intentId, outboxId, row, event };
+  }
+
+  it("1B4G7-01 a provider refund behind a receipt dead-lettered past the bound parks non-retryable DEAD_LETTERED, books nothing and the sweep leaves it", async () => {
+    const { world, event } = await setup(30);
+
+    expect(await deliver(world.tenant, event)).toEqual(DEAD);
+    expect(
+      await parkedOf(world, "AUTO_JOURNAL_RECEIPT_DEAD_LETTERED"),
+    ).toMatchObject([
+      { retryable: false, event_name: "payment.provider_refunded" },
+    ]);
+    // One hour on: the sweep (not the daily recheck) leaves a non-retryable row.
+    expect(
+      await retryParkedAutoJournals(
+        contextOf(world.tenant),
+        new Date(NOW.getTime() + 60 * 60 * 1000),
+      ),
+    ).toEqual({ posted: 0, stillParked: 0, failed: 0 });
+    // No money leaves customer_deposit or gateway_clearing without a receipt.
+    expect(await journalCount(world)).toBe(0);
+    expect(await balanceOf(world, "customer_deposit")).toBe(0);
+    expect(await balanceOf(world, "gateway_clearing")).toBe(0);
+  });
+
+  it("1B4G7-02 a receipt dead-lettered only recently still parks RECEIPT_PENDING (retryable)", async () => {
+    const { world, event } = await setup(0);
+    expect(await deliver(world.tenant, event)).toEqual(PENDING);
+  });
+
+  it("1B4G7-03 once the dead-lettered receipt is replayed and booked, the parked provider refund is released and books once", async () => {
+    const { world, intentId, outboxId, row, event } = await setup(30);
+    expect(await deliver(world.tenant, event)).toEqual(DEAD);
+
+    await markDelivered(world, outboxId);
+    await post(world, paymentPaid(world, intentId, 100_000));
+
+    expect(await sweep(world.tenant)).toEqual({
+      posted: 1,
+      stillParked: 0,
+      failed: 0,
+    });
+    const ids = await journalsByKey(world, `aj:provider-refund:${row}`);
+    expect(ids).toHaveLength(1);
+    expect(await linesOf(world, ids[0]!)).toEqual(refundLines(10_000));
+    // The receipt and the refund: booked once each, net 90.000 in clearing.
+    expect(await journalCount(world)).toBe(2);
+    expect(await balanceOf(world, "gateway_clearing")).toBe(90_000);
+    expect(await balanceOf(world, "customer_deposit")).toBe(-90_000);
+  });
+
+  it("MZ37Z-01 an application clock running AHEAD of the DB does not park a young dead letter (provider refund, payout, sale)", async () => {
+    const skewed = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() + 10 * 24 * 60 * 60 * 1000);
+    try {
+      // Dead-lettered one day ago on the DB clock: well inside the bound.
+      const { world, intentId, event } = await setup(1);
+      expect(await deliver(world.tenant, event)).toEqual(PENDING);
+
+      const ours = await seedOurRefund(world, intentId, 10_000);
+      expect(
+        await deliver(
+          world.tenant,
+          paymentRefunded(world, ours, intentId, 10_000),
+        ),
+      ).toEqual(PENDING);
+
+      const orderUlid = createUlid();
+      const sale: Sale = { gross: 90_000, pbjt: 10_000, intentId };
+      await seedPosOrder(world, orderUlid, sale, DAY);
+      expect(
+        await deliver(world.tenant, orderPaid(world, orderUlid, sale)),
+      ).toEqual(PENDING);
+      expect(await journalCount(world)).toBe(0);
+    } finally {
+      skewed.mockRestore();
+    }
+  });
+
+  it("MZ37Z-02 an application clock running BEHIND the DB still parks a dead letter older than the bound (provider refund, payout, sale)", async () => {
+    const skewed = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    try {
+      // Dead-lettered four days ago on the DB clock: past the bound.
+      const { world, intentId, event } = await setup(4);
+      expect(await deliver(world.tenant, event)).toEqual(DEAD);
+
+      const ours = await seedOurRefund(world, intentId, 10_000);
+      expect(
+        await deliver(
+          world.tenant,
+          paymentRefunded(world, ours, intentId, 10_000),
+        ),
+      ).toEqual(DEAD);
+
+      const orderUlid = createUlid();
+      const sale: Sale = { gross: 90_000, pbjt: 10_000, intentId };
+      await seedPosOrder(world, orderUlid, sale, DAY);
+      expect(
+        await deliver(world.tenant, orderPaid(world, orderUlid, sale)),
+      ).toEqual(DEAD);
+      expect(await journalCount(world)).toBe(0);
+    } finally {
+      skewed.mockRestore();
+    }
+  });
+});
