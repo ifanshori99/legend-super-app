@@ -44,6 +44,34 @@ export async function depositRefundedOfOrder(
   return rows.reduce((total, row) => total + Number(row.amountIdr), 0);
 }
 
+/**
+ * The deposit share a refund of `amountIdr` returns: in proportion to what the
+ * bill took in (cash plus deposit), over what earlier refunds already took,
+ * never above the deposit still held.
+ */
+export function depositShareOfRefundIdr(input: {
+  amountIdr: number;
+  posRefundedIdr: number;
+  depositRefundedIdr: number;
+  depositAppliedIdr: number;
+  paidInIdr: number;
+}): number {
+  if (input.paidInIdr <= 0) return 0;
+  return Math.min(
+    Math.max(0, input.depositAppliedIdr - input.depositRefundedIdr),
+    Math.max(
+      0,
+      Number(
+        (BigInt(
+          input.posRefundedIdr + input.depositRefundedIdr + input.amountIdr,
+        ) *
+          BigInt(input.depositAppliedIdr)) /
+          BigInt(input.paidInIdr),
+      ) - input.depositRefundedIdr,
+    ),
+  );
+}
+
 /** Deposit part each POS refund of the order released, keyed by refund id. */
 export async function depositRefundedByPosRefund(
   tx: Tx,

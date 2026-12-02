@@ -20,6 +20,11 @@ import {
 import { db } from "../db/index.ts";
 import { withTenant } from "../db/tenant.ts";
 import { setStaffPin } from "../services/device-pin.service.ts";
+import {
+  providerCutLeftIdr,
+  ticketRefundRoomIdr,
+} from "../services/facility-pos-tickets.ts";
+import { depositShareOfRefundIdr } from "../services/pos-deposit-refund.ts";
 import { recordProviderRefundInTx } from "../services/payment-provider-partial-refund.ts";
 import { createPosOverride } from "../services/staff-override.service.ts";
 import { agent, originHeader, signUp } from "./helpers.ts";
@@ -46,6 +51,7 @@ import {
 /** Kopi Rp25.000 + PBJT 10%. */
 const KOPI_TOTAL_IDR = 27_500;
 const MIXED_TOTAL_IDR = TICKET_TOTAL_IDR + KOPI_TOTAL_IDR;
+const TWO_TICKETS_TOTAL_IDR = TICKET_TOTAL_IDR * 2;
 
 let world: World;
 let supervisor: Staff;
@@ -253,6 +259,47 @@ async function paidMixedOrder(): Promise<{
     orderId,
     kopi: lineOf(world.kopiId),
     ticketLine: lineOf(ticketItem),
+  };
+}
+
+/** A paid bill of two ticket lines (one ticket each, tomorrow's slots). */
+async function paidTwoTicketOrder(): Promise<{
+  orderId: string;
+  lines: [string, string];
+}> {
+  const created = await post("", {
+    channel: "pos",
+    serviceType: "takeaway",
+    items: [
+      { menuItemId: ticketItem, quantity: 1, modifierIds: [] },
+      { menuItemId: ticketItem, quantity: 1, modifierIds: [] },
+    ],
+  });
+  expect(created.status, JSON.stringify(created.body)).toBeLessThan(300);
+  const orderId = (created.body.data as OrderView).id;
+  let order = await readOrder(orderId);
+  if (order.status === "draft") {
+    const submitted = await post(`/${orderId}/submit`, {
+      expectedStatus: order.status,
+    });
+    expect(submitted.status, JSON.stringify(submitted.body)).toBe(200);
+    order = await readOrder(orderId);
+  }
+  const paid = await post(`/${orderId}/tenders`, {
+    method: "cash",
+    receivedIdr: TWO_TICKETS_TOTAL_IDR,
+    expectedStatus: order.status,
+  });
+  expect(paid.status, JSON.stringify(paid.body)).toBe(201);
+  order = await readOrder(orderId);
+  const done = await post(`/${orderId}/complete`, {
+    expectedStatus: order.status,
+  });
+  expect(done.status, JSON.stringify(done.body)).toBe(200);
+  expect(order.items).toHaveLength(2);
+  return {
+    orderId,
+    lines: [order.items[0]!.id, order.items[1]!.id],
   };
 }
 
@@ -538,6 +585,95 @@ describe("F6a refund of a ticket line pays its full value", () => {
     const food = await refund(bill.orderId, [bill.kopi], KOPI_TOTAL_IDR);
     expect(food.status, JSON.stringify(food.body)).toBeLessThan(300);
     expect(await refundedIdr(bill.orderId)).toBe(KOPI_TOTAL_IDR);
+  });
+
+  it("F6A-17 two tickets on one bill: the provider money closes only the first ticket taken back, the second is paid in full (legend-zt3hm)", async () => {
+    const bill = await paidTwoTicketOrder();
+    const first = await linkTicket(bill.orderId, bill.lines[0]);
+    const second = await linkTicket(bill.orderId, bill.lines[1]);
+    await payViaProviderAndProviderRefund(
+      bill.orderId,
+      TICKET_TOTAL_IDR,
+      TWO_TICKETS_TOTAL_IDR,
+    );
+    const a = await refund(bill.orderId, [bill.lines[0]], TICKET_TOTAL_IDR);
+    expect(a.status, JSON.stringify(a.body)).toBeLessThan(300);
+    expect(await statusOf(first)).toBe("refunded");
+    expect(await refundedIdr(bill.orderId)).toBe(0);
+    const b = await refund(bill.orderId, [bill.lines[1]], TICKET_TOTAL_IDR);
+    expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
+    expect(await statusOf(second)).toBe("refunded");
+    // The guest got the second ticket's money back in cash; with the
+    // provider's part that is the whole bill, never more.
+    expect(await refundedIdr(bill.orderId)).toBe(TICKET_TOTAL_IDR);
+    expect(TICKET_TOTAL_IDR + (await refundedIdr(bill.orderId))).toBe(
+      TWO_TICKETS_TOTAL_IDR,
+    );
+  });
+
+  it("F6A-18 the provider money not used by an earlier ticket is the cut: the share of earlier tickets comes off it, never below zero (legend-zt3hm)", () => {
+    // Nothing taken back before: the whole provider money cuts.
+    expect(
+      providerCutLeftIdr({ providerOutIdr: 77_000, priorTicketRoomIdr: 0 }),
+    ).toBe(77_000);
+    // An earlier ticket held 77.000 when taken back: the money is spent.
+    expect(
+      providerCutLeftIdr({
+        providerOutIdr: 77_000,
+        priorTicketRoomIdr: 77_000,
+      }),
+    ).toBe(0);
+    // Partly spent, and an earlier room above the money never goes negative.
+    expect(
+      providerCutLeftIdr({
+        providerOutIdr: 100_000,
+        priorTicketRoomIdr: 77_000,
+      }),
+    ).toBe(23_000);
+    expect(
+      providerCutLeftIdr({
+        providerOutIdr: 50_000,
+        priorTicketRoomIdr: 77_000,
+      }),
+    ).toBe(0);
+  });
+
+  it("F6A-19 a deposit order the provider also returned: the ticket floor holds the deposit in proportion, so asking the ticket's value passes (legend-zt3hm)", () => {
+    // Bill 100.000 = cash 60.000 + deposit 40.000; the provider returned 30.000
+    // of the cash, so the cash room is 30.000. The ticket line holds 70.000.
+    const input = {
+      posRefundedIdr: 0,
+      depositRefundedIdr: 0,
+      depositAppliedIdr: 40_000,
+      paidInIdr: 100_000,
+    };
+    const ticketLinesIdr = 70_000;
+    const depositShareIdr = depositShareOfRefundIdr({
+      ...input,
+      amountIdr: ticketLinesIdr,
+    });
+    // 70.000 x 40% = 28.000 of the deposit comes back, not the whole 40.000.
+    expect(depositShareIdr).toBe(28_000);
+    const floorIdr = ticketRefundRoomIdr({
+      ticketLinesIdr,
+      roomIdr: 30_000,
+      depositShareIdr,
+    });
+    expect(floorIdr).toBe(58_000);
+    // What asking the ticket's value pays: cash cut to the room plus the
+    // deposit share. It meets the floor (the old floor, 30.000 + 40.000 =
+    // 70.000, was above it and refused the ticket for good).
+    expect(
+      Math.min(ticketLinesIdr - depositShareIdr, 30_000) + depositShareIdr,
+    ).toBe(floorIdr);
+    // Never above the lines, and never above what can go out.
+    expect(
+      ticketRefundRoomIdr({
+        ticketLinesIdr: 20_000,
+        roomIdr: 30_000,
+        depositShareIdr: 8_000,
+      }),
+    ).toBe(20_000);
   });
 
   it("F6A-11 mixed bill: a refund that names the food never pays the ticket's money (422 TICKET_REFUND_OVER_LINES)", async () => {
