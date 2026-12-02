@@ -721,7 +721,14 @@ describe("buy and renew", () => {
     );
     expect(live).toHaveLength(2);
     expect(live[1]!.starts_on > live[0]!.ends_on).toBe(true);
-    // The database refuses an overlapping period even without the service.
+    // The database refuses an overlapping period even without the service:
+    // with the queued renewal released, only the exclusion stands in the way.
+    await q(
+      s.world,
+      `UPDATE wfc_memberships SET status = 'cancelled', hold_expires_at = NULL
+        WHERE id = $1`,
+      [live[1]!.id],
+    );
     const error = await q(
       s.world,
       `INSERT INTO wfc_memberships
@@ -734,9 +741,7 @@ describe("buy and renew", () => {
          FROM wfc_memberships WHERE id = $1`,
       [first.pass.id],
     ).catch((e: { code?: string }) => e);
-    expect(error).toMatchObject({
-      code: expect.stringMatching(/^23(P01|505)$/),
-    });
+    expect(error).toMatchObject({ code: "23P01" });
   });
 
   it("another member's pass is not found", async () => {
