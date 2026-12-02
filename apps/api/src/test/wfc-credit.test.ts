@@ -940,7 +940,7 @@ describe("credit is not money the guest paid", () => {
     const cash = await cashPaid(order);
     expect(cash).toBeGreaterThan(0);
     const given = await withTenant(db, scopedContext(), (tx) =>
-      orderGivenOf(tx, world.tenant.tenantId, order.id),
+      orderGivenOf(tx, scopedContext().tenant.tenantId, order.id),
     );
     expect(given.paidIdr).toBe(cash);
   });
