@@ -78,7 +78,7 @@ export type WfcPaymentOutcome =
   /** Claim cancelled and its money recorded; the refund is left to the sweep. */
   | "late_refund_failed";
 
-type IntentRow = typeof paymentIntents.$inferSelect;
+export type IntentRow = typeof paymentIntents.$inferSelect;
 type LinkRow = typeof paymentLinks.$inferSelect;
 
 async function loadLink(
@@ -100,7 +100,7 @@ async function loadLink(
 }
 
 /** Refunds (not failed, not of a parked fund) of every code of the link. */
-async function linkRefundsIdr(
+export async function linkRefundsIdr(
   tx: Tx,
   context: ScopedTenantContext,
   linkId: string,
@@ -143,6 +143,73 @@ async function closeLateRefund(
     lateRefundRequest(intentId),
     () => Promise.resolve({ refundId: null as string | null }),
   );
+}
+
+/**
+ * Files one WS-05 refund request by `system:wfc` on a paid code of a claim
+ * (approval stays with a person). The caller holds the intent row lock and
+ * has capped `amount` by what the code and the claim still hold.
+ */
+export async function fileWfcRefundRow(
+  tx: Tx,
+  context: ScopedTenantContext,
+  intent: IntentRow,
+  amount: bigint,
+  reason: string,
+  now: Date,
+): Promise<typeof paymentRefunds.$inferSelect> {
+  const [inserted] = await tx
+    .insert(paymentRefunds)
+    .values({
+      tenantId: intent.tenantId,
+      outletId: intent.outletId,
+      paymentIntentId: intent.id,
+      amountIdr: idr(Number(amount)),
+      reason,
+      note: null,
+      requestedBy: WFC_SYSTEM_ACTOR,
+    })
+    .returning();
+  if (!inserted) throw new Error("Refund insert returned no row");
+  const row = await openRefundChainSafely(tx, context, inserted, now);
+  await recordAudit(
+    tx,
+    context,
+    {
+      id: createUlid(now.getTime()),
+      tenantId: context.tenant.tenantId,
+      outletId: row.outletId,
+      actorType: "system",
+      actorId: null,
+      deviceId: null,
+      action: "payment.refund_requested",
+      objectType: "payment_refund",
+      objectId: row.id,
+      reason: row.reason,
+      maskedChanges: {
+        before: null,
+        after: { amountIdr: row.amountIdr, status: row.status },
+      },
+      ipHash: null,
+      sensitiveAccess: false,
+      retentionClass: "audit_2y",
+      createdAt: now.toISOString(),
+    },
+    ["amountIdr", "status"],
+  );
+  await appendPaymentEvent(tx, context, {
+    name: "payment.refund_requested",
+    aggregateId: row.id,
+    outletId: row.outletId,
+    actor: { type: "system" },
+    payload: {
+      refundId: row.id,
+      paymentIntentId: row.paymentIntentId,
+      amountIdr: row.amountIdr,
+    },
+    now,
+  });
+  return row;
 }
 
 /**
@@ -191,58 +258,14 @@ async function requestLateRefund(
         (await linkRefundsIdr(tx, context, claim.paymentLinkId!));
       const amount = free < claimLeft ? free : claimLeft;
       if (amount <= 0n) return { refundId: null as string | null };
-      const [inserted] = await tx
-        .insert(paymentRefunds)
-        .values({
-          tenantId: intent.tenantId,
-          outletId: intent.outletId,
-          paymentIntentId: intent.id,
-          amountIdr: idr(Number(amount)),
-          reason:
-            "Refund pass WFC yang tidak dapat diterbitkan (bayar telat, pesanan kursi batal, atau penjualan ditutup)",
-          note: null,
-          requestedBy: WFC_SYSTEM_ACTOR,
-        })
-        .returning();
-      if (!inserted) throw new Error("Refund insert returned no row");
-      const row = await openRefundChainSafely(tx, context, inserted, now);
-      await recordAudit(
+      const row = await fileWfcRefundRow(
         tx,
         context,
-        {
-          id: createUlid(now.getTime()),
-          tenantId: context.tenant.tenantId,
-          outletId: row.outletId,
-          actorType: "system",
-          actorId: null,
-          deviceId: null,
-          action: "payment.refund_requested",
-          objectType: "payment_refund",
-          objectId: row.id,
-          reason: row.reason,
-          maskedChanges: {
-            before: null,
-            after: { amountIdr: row.amountIdr, status: row.status },
-          },
-          ipHash: null,
-          sensitiveAccess: false,
-          retentionClass: "audit_2y",
-          createdAt: now.toISOString(),
-        },
-        ["amountIdr", "status"],
-      );
-      await appendPaymentEvent(tx, context, {
-        name: "payment.refund_requested",
-        aggregateId: row.id,
-        outletId: row.outletId,
-        actor: { type: "system" },
-        payload: {
-          refundId: row.id,
-          paymentIntentId: row.paymentIntentId,
-          amountIdr: row.amountIdr,
-        },
+        intent,
+        amount,
+        "Refund pass WFC yang tidak dapat diterbitkan (bayar telat, pesanan kursi batal, atau penjualan ditutup)",
         now,
-      });
+      );
       filed = true;
       return { refundId: row.id as string | null };
     },
@@ -250,7 +273,7 @@ async function requestLateRefund(
   return filed ? response.refundId : null;
 }
 
-async function setClaim(
+export async function setClaim(
   tx: Tx,
   context: ScopedTenantContext,
   claimId: string,
@@ -271,7 +294,7 @@ async function setClaim(
 }
 
 /** Cancels a pending claim and closes its link (caller holds link and claim). */
-async function cancelPending(
+export async function cancelPending(
   tx: Tx,
   context: ScopedTenantContext,
   claim: WfcClaimRow,
@@ -323,7 +346,7 @@ function onTime(
 }
 
 /** Lock errors are retried (event redelivery, next sweep); never swallowed. */
-function isLockError(error: unknown): boolean {
+export function isLockError(error: unknown): boolean {
   const code = pgErrorCode(error);
   return code === LOCK_NOT_AVAILABLE || code === DEADLOCK_DETECTED;
 }

@@ -95,6 +95,10 @@ describe("W2 member WFC routes", () => {
         .post(`/api/wfc/claims/${randomUUID()}/payment`)
         .set(memberHeaders)
         .set(originHeader),
+      await anon
+        .post(`/api/wfc/claims/${randomUUID()}/cancel`)
+        .set(memberHeaders)
+        .set(originHeader),
     ])
       expect(res.status).toBe(401);
   });
@@ -109,6 +113,10 @@ describe("W2 member WFC routes", () => {
         .send(HOLD),
       await member.client
         .post(`/api/wfc/claims/${randomUUID()}/payment`)
+        .set(memberHeaders)
+        .set({ Origin: "https://evil.example" }),
+      await member.client
+        .post(`/api/wfc/claims/${randomUUID()}/cancel`)
         .set(memberHeaders)
         .set({ Origin: "https://evil.example" }),
     ])
@@ -176,6 +184,19 @@ describe("W2 member WFC routes", () => {
       .set(memberHeaders)
       .set(originHeader);
     expect(refresh.status).toBe(404);
+    // W3: nor cancelled.
+    const cancel = await member.client
+      .post(`/api/wfc/claims/${claimId}/cancel`)
+      .set(memberHeaders)
+      .set(originHeader);
+    expect(cancel.status).toBe(404);
+    const [kept] = (
+      await owner.query(
+        "SELECT status FROM wfc_seat_reservations WHERE id = $1",
+        [claimId],
+      )
+    ).rows;
+    expect(kept).toEqual({ status: "pending_payment" });
     const list = await member.client
       .get("/api/wfc/claims")
       .set(memberHeaders)
@@ -197,5 +218,10 @@ describe("W2 member WFC routes", () => {
       .set(originHeader);
     expect(refresh.status).toBe(400);
     expect(refresh.body.error.code).toBe("VALIDATION_FAILED");
+    const cancel = await member.client
+      .post("/api/wfc/claims/not-a-uuid/cancel")
+      .set(memberHeaders)
+      .set(originHeader);
+    expect(cancel.status).toBe(400);
   });
 });

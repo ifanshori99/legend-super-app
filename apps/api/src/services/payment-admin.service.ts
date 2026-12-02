@@ -44,6 +44,7 @@ import { failedRefundHoldsOrderSql } from "./payment-refund-failed-open.ts";
 import { parkedEdgeRefundHoldOfIntent } from "./payment-refund-edge-history.ts";
 import { netPosTendersOfIntentSql } from "./pos-intent-attribution.ts";
 import { depositInUseOfIntent } from "./reservation-deposit-credit.ts";
+import { isWfcPassIntent, wfcPassInUseOfIntent } from "./wfc-refund-hold.ts";
 import {
   appendPaymentEvent,
   assertPaymentPermission,
@@ -146,6 +147,12 @@ export async function refundableBalance(
   );
   const qrSaleInUse = await qrSaleInUseOfIntent(tx, intent.tenantId, intent.id);
   const chargeInUse = await chargeInUseOfIntent(tx, intent.tenantId, intent.id);
+  // Brief 1270 W3: a WFC pass that holds or used its seat keeps its money.
+  const wfcPassInUse = await wfcPassInUseOfIntent(
+    tx,
+    intent.tenantId,
+    intent.id,
+  );
   // Brief 1244 r2: a legacy edge refund parked for the order already paid the
   // guest from the drawer. Unreadable history holds the whole cap.
   const parkedEdge = await parkedEdgeRefundHoldOfIntent(tx, {
@@ -159,6 +166,7 @@ export async function refundableBalance(
     posSaleInUse +
     qrSaleInUse +
     chargeInUse +
+    wfcPassInUse +
     (parkedEdge ?? paid);
   const cap = paid > held ? paid - held : 0n;
   return {
@@ -170,6 +178,7 @@ export async function refundableBalance(
     posSaleInUse,
     qrSaleInUse,
     chargeInUse,
+    wfcPassInUse,
     providerRefunded,
     parkedEdgeRefund: parkedEdge,
   };
@@ -677,6 +686,13 @@ export async function createRefund(
             "REFUND_SOURCE_DOCUMENT",
             "Payment belongs to a sales document; refund it from the owning module.",
           );
+        // Brief 1270 W3: a WFC pass is refunded only by its own rules.
+        if (await isWfcPassIntent(tx, intent))
+          throw new HttpError(
+            409,
+            "REFUND_WFC_PASS",
+            "Payment is for a WFC pass; it is refunded only by cancelling the pass.",
+          );
         if (
           !intent.paidAt ||
           !["paid", "partially_refunded"].includes(intent.status)
@@ -815,6 +831,7 @@ export async function listRefundablePayments(
     const payments = [];
     for (const intent of intents) {
       if (!intent.paidAt || hasSourceDocument(intent)) continue;
+      if (await isWfcPassIntent(tx, intent)) continue;
       // The DP a table bill uses is shown as not refundable: paid stays
       // refunded + refundable (contract refine), net of that DP.
       const { cap, reserved } = await refundableBalance(tx, intent, {
