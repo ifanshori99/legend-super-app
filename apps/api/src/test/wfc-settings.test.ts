@@ -3,11 +3,14 @@
 // restricted app role (RLS forced). AI never applies: a version is written only
 // after another person with `wfc.policy.manage` approved the exact numbers.
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterAll, describe, expect, it } from "vitest";
 import { establishTenantContext } from "@starter/shared/core/server";
 import type { ScopedTenantContext } from "@starter/shared/core";
+import { ROLE_TEMPLATES } from "@starter/shared/access";
 import type { ProposeWfcSettingsInput } from "@starter/shared/wfc";
 import { db } from "../db/index.ts";
+import { roleTemplateValues } from "../services/access.service.ts";
 import { withTenant } from "../db/tenant.ts";
 import { decideApprovalRequest } from "../services/platform-approval.service.ts";
 import {
@@ -92,37 +95,40 @@ async function assign(tenantId: string, userId: string, roleId: string) {
   );
 }
 
-/** The Owner and General Manager template roles of the tenant (S15). */
+/** The real Owner / General Manager template of the tenant (S15). */
 async function templateRole(
   tenantId: string,
   key: "owner" | "general_manager",
-  permissions: string[],
 ) {
   const found = await owner.query<{ id: string }>(
     "SELECT id FROM roles WHERE tenant_id = $1 AND template_key = $2",
     [tenantId, key],
   );
   if (found.rows[0]) return found.rows[0].id;
+  const template = roleTemplateValues(tenantId).find(
+    (row) => row.templateKey === key,
+  )!;
   const roleId = randomUUID();
   await owner.query(
-    `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, allowed_scope_types)
-     VALUES ($1, $2, $3, true, $4, $5, '["tenant"]')`,
-    [roleId, tenantId, `Template ${key}`, key, JSON.stringify(permissions)],
+    `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, mfa_required, allowed_scope_types)
+     VALUES ($1, $2, $3, true, $4, $5, $6, $7)`,
+    [
+      roleId,
+      tenantId,
+      template.name,
+      key,
+      JSON.stringify(template.permissions),
+      template.mfaRequired,
+      JSON.stringify(template.allowedScopeTypes),
+    ],
   );
   return roleId;
 }
 
 async function setup() {
   const world = await createWorld();
-  const ownerTemplate = await templateRole(world.tenantId, "owner", [
-    ...APPROVER,
-    ...POLICY,
-  ]);
-  const gmTemplate = await templateRole(
-    world.tenantId,
-    "general_manager",
-    APPROVER,
-  );
+  const ownerTemplate = await templateRole(world.tenantId, "owner");
+  const gmTemplate = await templateRole(world.tenantId, "general_manager");
   const approverRole = await seedRole(world.tenantId, APPROVER);
   await owner.query(
     `INSERT INTO approval_policies (tenant_id, action_type, threshold_idr, approver_role_id, levels)
@@ -134,9 +140,9 @@ async function setup() {
   const proposer = await seedUser(world.tenantId, proposerRole);
   await assign(world.tenantId, proposer, ownerTemplate);
   const approver = await seedUser(world.tenantId, approverRole);
+  // The real GM template carries wfc.policy.manage itself (migration 0547).
   await assign(world.tenantId, approver, gmTemplate);
   const policyRole = await seedRole(world.tenantId, POLICY);
-  await assign(world.tenantId, approver, policyRole);
   // Can decide in the inbox but holds no wfc.policy.manage.
   const decideOnly = await seedUser(world.tenantId, approverRole);
   const zoneId = randomUUID();
@@ -326,7 +332,12 @@ describe("WFC settings: a proposal is bound to its numbers", () => {
     });
     const { reason: _reason, ...approved } = numbers(s);
     void _reason;
-    expect(request.payload).toEqual({ ...approved, version: 1 });
+    // Every number, and the proposer's side (an Owner here) fixed at the proposal.
+    expect(request.payload).toEqual({
+      ...approved,
+      version: 1,
+      proposerSides: ["owner"],
+    });
     // Pending: nothing applies, the outlet still cannot sell.
     expect(await apply(s, proposal.chainId)).toBeNull();
     expect(await versionCount(s)).toBe(0);
@@ -735,10 +746,8 @@ describe("S15: GM and Owner approve each other (review K W2 no. 6)", () => {
 
   it("GM proposes, another GM approves: nothing is written", async () => {
     const s = await setup();
-    const gmProposer = await person(s, s.gmTemplate, [
-      s.proposerRole,
-      s.policyRole,
-    ]);
+    // Only the real GM template: it must carry wfc.policy.manage itself.
+    const gmProposer = await person(s, null, [s.gmTemplate]);
     const { applied } = await run(s, gmProposer, s.approver);
     expect(applied).toBeNull();
     expect(await versionCount(s)).toBe(0);
@@ -746,10 +755,8 @@ describe("S15: GM and Owner approve each other (review K W2 no. 6)", () => {
 
   it("GM proposes, an Owner approves: written, with both people on the row", async () => {
     const s = await setup();
-    const gmProposer = await person(s, s.gmTemplate, [
-      s.proposerRole,
-      s.policyRole,
-    ]);
+    // Only the real GM template: it must carry wfc.policy.manage itself.
+    const gmProposer = await person(s, null, [s.gmTemplate]);
     // The matrix names only the custom approver role; the Owner is added to
     // the request's step, so the template role alone may decide.
     const ownerApprover = await person(s, null, [s.ownerTemplate]);
@@ -830,5 +837,127 @@ describe("S15: GM and Owner approve each other (review K W2 no. 6)", () => {
     expect(head.required_steps[0].approverRoleIds.sort()).toEqual(
       [s.approverRole, s.ownerTemplate, s.gmTemplate].sort(),
     );
+  });
+
+  it("a GM scoped to another brand has no side here", async () => {
+    const s = await setup();
+    const otherBrand = randomUUID();
+    await owner.query(
+      "INSERT INTO brands (id, tenant_id, slug, name) VALUES ($1, $2, $3, 'Lain')",
+      [otherBrand, s.world.tenantId, `lain-${short()}`],
+    );
+    const gmElsewhere = await seedUser(s.world.tenantId, s.approverRole);
+    await owner.query(
+      `INSERT INTO role_assignments (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+       VALUES ($1, $2, $3, 'brand', $4, now() - interval '1 minute', $2)`,
+      [s.world.tenantId, gmElsewhere, s.gmTemplate, otherBrand],
+    );
+    await assign(s.world.tenantId, gmElsewhere, s.policyRole);
+    const { applied } = await run(s, s.proposer, gmElsewhere);
+    expect(applied).toBeNull();
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("a proposer whose role ends after the decision keeps the side recorded at the proposal", async () => {
+    const s = await setup();
+    const otherOwner = await person(s, s.ownerTemplate, [s.approverRole]);
+    const proposal = await proposeWfcSettings(
+      s.world.context,
+      s.proposer,
+      numbers(s),
+    );
+    await decide(s, otherOwner, proposal.chainId);
+    // Owner proposed, Owner decided: refused. Ending the proposer's roles now
+    // must not turn the refusal into "proposer has no side, anyone goes".
+    await owner.query(
+      "UPDATE role_assignments SET valid_until = now() - interval '1 second' WHERE tenant_id = $1 AND user_id = $2",
+      [s.world.tenantId, s.proposer],
+    );
+    expect(await apply(s, proposal.chainId)).toBeNull();
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("an approver whose role ends after deciding writes nothing", async () => {
+    const s = await setup();
+    const proposal = await proposeWfcSettings(
+      s.world.context,
+      s.proposer,
+      numbers(s),
+    );
+    await decide(s, s.approver, proposal.chainId);
+    await owner.query(
+      "UPDATE role_assignments SET valid_until = now() - interval '1 second' WHERE tenant_id = $1 AND user_id = $2 AND role_id = $3",
+      [s.world.tenantId, s.approver, s.gmTemplate],
+    );
+    expect(await apply(s, proposal.chainId)).toBeNull();
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("a proposal without its recorded proposer side applies nothing (fail closed)", async () => {
+    const s = await setup();
+    const proposal = await proposeWfcSettings(
+      s.world.context,
+      s.proposer,
+      numbers(s),
+    );
+    await decide(s, s.approver, proposal.chainId);
+    await owner.query(
+      "UPDATE approval_requests SET payload = payload - 'proposerSides' WHERE id = $1",
+      [proposal.chainId],
+    );
+    expect(await apply(s, proposal.chainId)).toBeNull();
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("a tenant without a price_change policy cannot propose (409 APPROVAL_POLICY_MISSING)", async () => {
+    const s = await setup();
+    await owner.query(
+      "DELETE FROM approval_policies WHERE tenant_id = $1 AND action_type = 'price_change'",
+      [s.world.tenantId],
+    );
+    expect(
+      await failure(
+        proposeWfcSettings(s.world.context, s.proposer, numbers(s)),
+      ),
+    ).toMatchObject({ status: 409, code: "APPROVAL_POLICY_MISSING" });
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("only owner, general_manager and tenant_admin templates hold wfc.policy.manage", () => {
+    const holders = ROLE_TEMPLATES.filter((role) =>
+      (role.permissions as readonly string[]).includes("wfc.policy.manage"),
+    )
+      .map((role) => role.key)
+      .sort();
+    expect(holders).toEqual(["general_manager", "owner", "tenant_admin"]);
+  });
+
+  it("migration 0547 adds the code to the stored GM template once, nothing else", async () => {
+    const s = await setup();
+    const sqlText = readFileSync(
+      new URL("../../drizzle/0547_wfc_gm_policy_grant.sql", import.meta.url),
+      "utf8",
+    );
+    const code = "wfc.policy.manage";
+    const client = await owner.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "UPDATE roles SET permissions = permissions - $2 WHERE tenant_id = $1",
+        [s.world.tenantId, code],
+      );
+      await client.query(sqlText);
+      await client.query(sqlText);
+      const { rows } = await client.query<{ key: string; n: number }>(
+        `SELECT coalesce(template_key, name) AS key,
+                (SELECT count(*)::int FROM jsonb_array_elements_text(permissions) c WHERE c = $2) AS n
+           FROM roles WHERE tenant_id = $1 AND permissions ? $2`,
+        [s.world.tenantId, code],
+      );
+      expect(rows).toEqual([{ key: "general_manager", n: 1 }]);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
   });
 });

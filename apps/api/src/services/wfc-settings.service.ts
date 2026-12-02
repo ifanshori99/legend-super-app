@@ -126,8 +126,9 @@ function parseInput<Schema extends z.ZodType>(
 }
 
 /**
- * Which of Owner / General Manager the user holds on the outlet right now:
- * an active assignment of that template whose scope reaches the outlet.
+ * Which of Owner / General Manager the user holds on the outlet: an assignment
+ * of that template whose scope reaches the outlet, active now, or active at
+ * `asOf` when given (a recorded decision is judged at its own instant).
  */
 async function crossSidesOf(
   tx: Tx,
@@ -135,16 +136,18 @@ async function crossSidesOf(
   userId: string,
   outletId: string,
   now: Date,
+  asOf?: Date,
 ): Promise<ReadonlySet<CrossSide>> {
   const data = await loadTenantAccessInTransaction(tx, context, userId, {
     approver: true,
+    ...(asOf ? { includeInactive: true } : {}),
   });
   const snapshot = resolveAccessSnapshot({
     tenant: context.tenant,
     userId,
     ...data,
     mfaVerified: false,
-    now,
+    now: asOf ?? now,
   });
   return new Set(
     CROSS_SIDES.filter((side) =>
@@ -154,6 +157,22 @@ async function crossSidesOf(
       }),
     ),
   );
+}
+
+/** The sides a proposal recorded for its proposer; null when absent or bad. */
+function recordedProposerSides(
+  payload: unknown,
+): ReadonlySet<CrossSide> | null {
+  const raw =
+    typeof payload === "object" && payload !== null
+      ? (payload as Record<string, unknown>).proposerSides
+      : undefined;
+  if (
+    !Array.isArray(raw) ||
+    !raw.every((side) => CROSS_SIDES.includes(side as CrossSide))
+  )
+    return null;
+  return new Set(raw as CrossSide[]);
 }
 
 /** The tenant's Owner and General Manager template roles. */
@@ -676,6 +695,10 @@ export async function proposeWfcSettings(
         ) + 1,
       ...numbers,
     };
+    // The proposer's side is fixed now: a role that ends later changes nothing.
+    const proposerSides = [
+      ...(await crossSidesOf(tx, context, actor, outletId, now)),
+    ];
     const opened = await openApprovalRequest(tx, context, {
       sourceModule: WFC_APPROVAL_SOURCE_MODULE,
       actionType: WFC_APPROVAL_ACTION,
@@ -686,7 +709,7 @@ export async function proposeWfcSettings(
       requestedBy: actor,
       source: "user",
       requestReason: reason,
-      payload,
+      payload: { ...payload, proposerSides },
       alwaysRequire: true,
       // The crossed rule needs both: whoever the matrix names, an Owner and
       // a General Manager can decide a WFC proposal (the matrix is untouched).
@@ -860,9 +883,18 @@ export async function applyApprovedWfcSettings(
     if (error instanceof HttpError && error.status === 403) return null;
     throw error;
   }
+  // Crossed rule (S15), fail closed: the proposer's recorded side, and an
+  // approver who held a side when deciding and still holds one now.
+  const proposerSides = recordedProposerSides(head.payload);
   if (
+    proposerSides === null ||
+    last.decidedAt === null ||
     !crossApproved(
-      await crossSidesOf(tx, context, head.requestedBy, outletId, now),
+      proposerSides,
+      await crossSidesOf(tx, context, approver, outletId, now, last.decidedAt),
+    ) ||
+    !crossApproved(
+      proposerSides,
       await crossSidesOf(tx, context, approver, outletId, now),
     )
   )
