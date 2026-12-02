@@ -123,20 +123,23 @@ export function heldIssuesQuery(tenantId: string, options: HeldIssuesOptions) {
         ) h
     ), cases AS MATERIALIZED (
       SELECT DISTINCT issue_id, since FROM rel
-    ), latest_block AS MATERIALIZED (
-      -- The latest block row of each issue, every issue in one pass over the
-      -- audit rows of the window (not one range scan per issue: the audit
-      -- table is row level secured, so no index on the object id can serve).
-      SELECT DISTINCT ON (c.issue_id) c.issue_id, a.created_at, a.event
-        FROM cases c
-        JOIN audit_logs a
-          ON a.tenant_id = ${tenantId}
-         -- Written after the issue was resolved: bounds the scan to one issue.
-         AND a.created_at >= c.since - interval '1 day'
-         AND a.event->>'objectId' = c.issue_id::text
+    ), block_rows AS MATERIALIZED (
+      -- Every block audit row of the window, read once (not one range scan per
+      -- issue: the audit table is row level secured, so no index on the object
+      -- id can serve). The window starts at the oldest waiting issue.
+      SELECT a.id, a.created_at, a.event, a.event->>'objectId' AS object_id
+        FROM audit_logs a
+       WHERE a.tenant_id = ${tenantId}
+         AND a.created_at >= (SELECT min(since) FROM cases) - interval '1 day'
          AND a.event->>'action' IN (${AUDIT_BLOCKED}, ${AUDIT_REFILE_BLOCKED})
-       WHERE a.created_at >= (SELECT min(since) FROM cases) - interval '1 day'
-       ORDER BY c.issue_id, a.created_at DESC, a.id DESC
+    ), latest_block AS MATERIALIZED (
+      SELECT DISTINCT ON (c.issue_id) c.issue_id, b.created_at, b.event
+        FROM cases c
+        JOIN block_rows b
+          ON b.object_id = c.issue_id::text
+         -- Written after the issue was resolved: bounds the rows to one issue.
+         AND b.created_at >= c.since - interval '1 day'
+       ORDER BY c.issue_id, b.created_at DESC, b.id DESC
     ), blocked AS MATERIALIZED (
       SELECT b.issue_id, b.created_at AS held_at,
              b.event->'maskedChanges'->'after'->>'blockedReason' AS reason,
@@ -149,17 +152,19 @@ export function heldIssuesQuery(tenantId: string, options: HeldIssuesOptions) {
                  ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
                0) AS wanted_idr
         FROM latest_block b
+    ), failure_rows AS MATERIALIZED (
+      SELECT a.created_at, a.event->>'objectId' AS object_id
+        FROM audit_logs a
+       WHERE a.tenant_id = ${tenantId}
+         AND a.created_at >= (SELECT min(held_at) FROM blocked)
+         AND a.event->>'action' = ${AUDIT_REPLAY_FAILED}
     ), failed AS (
       -- A replay failure counts only when it is not older than the held row.
       SELECT DISTINCT k.issue_id
         FROM blocked k
-        JOIN audit_logs a
-          ON a.tenant_id = ${tenantId}
-         AND a.created_at >= k.held_at
-         AND a.event->>'objectId' = k.issue_id::text
-         AND a.event->>'action' = ${AUDIT_REPLAY_FAILED}
+        JOIN failure_rows f
+          ON f.object_id = k.issue_id::text AND f.created_at >= k.held_at
        WHERE k.reason = ${HELD_BLOCK}
-         AND a.created_at >= (SELECT min(held_at) FROM blocked)
     ), held AS (
       SELECT r.issue_id, r.order_id, r.outlet_id,
              k.held_at, k.wanted_idr, (f.issue_id IS NOT NULL) AS replay_failed,

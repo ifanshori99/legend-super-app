@@ -272,7 +272,8 @@ async function seedBulk(tpl: Template, count: number, financeUserId: string) {
                            WHEN s.kind = 17 THEN now() + interval '1 hour'
                            ELSE s.resolved + interval '10 minutes' END`,
         resolved_by: `CASE WHEN s.kind = 18 THEN NULL ELSE '${financeUserId}' END`,
-        resolution: "CASE WHEN s.kind = 18 THEN NULL ELSE 'not_this_intent' END",
+        resolution:
+          "CASE WHEN s.kind = 18 THEN NULL ELSE 'not_this_intent' END",
         resolution_note:
           "CASE WHEN s.kind = 18 THEN NULL ELSE 'Dicek di dashboard.' END",
       }) + done(),
@@ -543,7 +544,6 @@ async function pagesOf(statement: SQL, label: string) {
     const read = Number(/shared read=(\d+)/.exec(line)?.[1] ?? 0);
     const time = /Execution Time: ([\d.]+) ms/.exec(plan.join("\n"))?.[1];
     console.info(`nu06m ${label}: ${hit + read} pages, ${time} ms`);
-    if (process.env.NU06M_PLAN) console.info(plan.join("\n"));
     return hit + read;
   });
 }
@@ -583,9 +583,9 @@ describe("legend-nu06m held-issues cost", () => {
     ]);
     const failed = newest.after.filter((row) => row.replay_failed === true);
     expect(failed).toHaveLength(BULK / 100);
-    expect(
-      failed.every((row) => kinds.get(String(row.issue_id)) === 17),
-    ).toBe(true);
+    expect(failed.every((row) => kinds.get(String(row.issue_id)) === 17)).toBe(
+      true,
+    );
     // Kind 16 has no wanted amount in its audit row: the failed refund tells it.
     expect(
       newest.after
@@ -612,7 +612,10 @@ describe("legend-nu06m held-issues cost", () => {
       { limit: 100_000, outletId: randomUUID() },
       {
         limit: 40,
-        after: [new Date(String(mid.held_at)).toISOString(), String(mid.issue_id)],
+        after: [
+          new Date(String(mid.held_at)).toISOString(),
+          String(mid.issue_id),
+        ],
       },
       { limit: 40, order: "issue", afterIssueId: String(mid.issue_id) },
     ];
