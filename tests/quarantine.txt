@@ -1,0 +1,7 @@
+# Flake karantina: test yang gagal di suite penuh tapi lulus saat diulang terarah.
+# Format: <berkas test> | <bead> | <tanggal> | catatan. Test tidak dilonggarkan; bead menutup akar.
+apps/api/src/test/crm-promo-api.test.ts | legend-0hhs1 | 2026-12-02 | 6 test gagal di run penuh 49d2e3014
+apps/api/src/test/edge-failover-schema.test.ts | legend-0hhs1 | 2026-12-02 | F1 preflight F<number>
+apps/api/src/test/menu-availability.test.ts | legend-0hhs1 | 2026-12-02 | ORD-05 price list per business date
+apps/api/src/test/public-rate-limit.test.ts | legend-0hhs1 | 2026-12-02 | wd4b website menu
+apps/api/src/test/e2e-az/az-a-qr-order-pay.test.ts | legend-0hhs1 | 2026-12-02 | PAY-03 webhook
