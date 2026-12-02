@@ -41,7 +41,7 @@
 // Permission checks are the route's job (`requireOutletPermission`); the
 // outlet scope of the context is enforced here.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   CoreError,
   assertOutletInScope,
@@ -1301,10 +1301,21 @@ async function parkConfirmedResume(
         current.gatewayIntegrationId,
         "stop",
       );
-      await client.cancelSubscription(
+      const answer = await client.cancelSubscription(
         current.providerSubscriptionId,
-        `cancel:${current.id}:after-resume:${attemptKey}`,
+        `cancel-ar:${current.id}:${createHash("sha256").update(attemptKey).digest("hex").slice(0, 16)}`,
       );
+      if (
+        !doitSubscriptionActionConfirmed(
+          "cancel",
+          answer,
+          current.providerSubscriptionId,
+        )
+      )
+        logger.error(
+          { subscriptionId: current.id },
+          "DOIT did not confirm the cancel of a cancelled subscription after a resume",
+        );
     } catch (error) {
       logger.error(
         {

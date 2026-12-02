@@ -491,7 +491,8 @@ describe("4ixab resume racing a CANCEL_PENDING park", () => {
 
     expect(base.state.resumes).toBe(1);
     expect(cancels).toHaveLength(1);
-    expect(cancels[0]).toContain(`cancel:${subId}:after-resume:`);
+    expect(cancels[0]).toMatch(new RegExp(`^cancel-ar:${subId}:[0-9a-f]{16}$`));
+    expect(cancels[0]!.length).toBeLessThanOrEqual(67);
     expect((await stateOf(subId)).status).toBe("cancelled");
     expect(await alertCount()).toBe(before + 1);
   });
