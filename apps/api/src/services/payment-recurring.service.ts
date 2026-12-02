@@ -76,6 +76,7 @@ import { logger } from "../lib/logger";
 import { assertRecurringPlanOpen } from "./facility-shower-gate";
 import { revokeSubscriptionGrace } from "./facility-subscription-quota";
 import { appendNotificationEvent } from "./notification-events";
+import { alertResumeBillingParked } from "./payment-recurring-resume-alert";
 import {
   createDoitRecurringClient,
   type DoitRecurringClient,
@@ -1185,6 +1186,8 @@ type SubscriptionAction = "pause" | "resume" | "cancel";
  * so it is `needs_reconcile`: no access, no resume, only a cancel or the
  * reconcile tools move it on. */
 const CANCEL_PENDING = "CANCEL_PENDING";
+const CANCEL_PENDING_MESSAGE =
+  "Penghentian langganan di gateway belum terkonfirmasi. Batalkan langganan atau periksa di gateway.";
 
 /** Best effort: a failure here must not hide the original provider error. */
 async function parkFailedStop(
@@ -1324,6 +1327,28 @@ async function changeSubscription(
       );
   }
 
+  // legend-4ixab: `current` was read without a lock, so a failed cancel may have
+  // parked the row since. Look again under the row lock BEFORE the call: once
+  // DOIT answers a resume it bills again. (A park that lands after this check is
+  // handled after the answer, below.)
+  if (action === "resume")
+    await withTenant(db, context, async (tx) => {
+      const [fresh] = await tx
+        .select({
+          reconcileReason: paymentRecurringSubscriptions.reconcileReason,
+        })
+        .from(paymentRecurringSubscriptions)
+        .where(
+          and(
+            eq(paymentRecurringSubscriptions.tenantId, tenantId),
+            eq(paymentRecurringSubscriptions.id, current.id),
+          ),
+        )
+        .for("update");
+      if (fresh?.reconcileReason === CANCEL_PENDING)
+        throw new CoreError("CONFLICT", CANCEL_PENDING_MESSAGE);
+    });
+
   // Only a resume can make DOIT charge again; pause and cancel must work even
   // when the integration is disabled or the provider left the tenant plan.
   const key = `${action}:${current.id}:${current.updatedAt.toISOString()}`;
@@ -1399,7 +1424,10 @@ async function changeSubscription(
     );
   }
 
-  return withTenant(db, context, async (tx) => {
+  // Set when DOIT confirmed a resume (it bills again) but the row was parked
+  // as CANCEL_PENDING meanwhile: the park is committed, then the call fails.
+  let resumedWhileParked = false;
+  const result = await withTenant(db, context, async (tx) => {
     const [locked] = await tx
       .select()
       .from(paymentRecurringSubscriptions)
@@ -1415,11 +1443,43 @@ async function changeSubscription(
 
     // A parked failed stop (possibly written after this call started) only
     // leaves through a confirmed cancel: pause and resume never clear it.
-    if (action !== "cancel" && locked.reconcileReason === CANCEL_PENDING)
-      throw new CoreError(
-        "CONFLICT",
-        "Penghentian langganan di gateway belum terkonfirmasi. Batalkan langganan atau periksa di gateway.",
+    if (action !== "cancel" && locked.reconcileReason === CANCEL_PENDING) {
+      if (action === "pause")
+        throw new CoreError("CONFLICT", CANCEL_PENDING_MESSAGE);
+      // DOIT already confirmed the resume, so it may bill this row again: never
+      // silent. Write `needs_reconcile` explicitly (the marker stays, so resume
+      // stays refused and only a confirmed cancel closes it), alarm the
+      // supervisors once, and fail the call after this commit.
+      await tx
+        .update(paymentRecurringSubscriptions)
+        .set({
+          status: "needs_reconcile",
+          reconcileReason: CANCEL_PENDING,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(paymentRecurringSubscriptions.tenantId, tenantId),
+            eq(paymentRecurringSubscriptions.id, locked.id),
+          ),
+        );
+      await alertResumeBillingParked(
+        tx,
+        context,
+        {
+          subscriptionId: locked.id,
+          outletId: locked.outletId,
+          attemptKey: key,
+        },
+        now,
       );
+      logger.warn(
+        { subscriptionId: locked.id },
+        "DOIT confirmed a resume of a CANCEL_PENDING subscription: needs_reconcile",
+      );
+      resumedWhileParked = true;
+      return locked;
+    }
 
     if (action === "resume") {
       // The decision was made on this status; anything else moved it.
@@ -1496,6 +1556,9 @@ async function changeSubscription(
       );
     throw error;
   });
+  if (resumedWhileParked)
+    throw new CoreError("CONFLICT", CANCEL_PENDING_MESSAGE);
+  return result;
 }
 
 export const pauseSubscription = (
