@@ -206,6 +206,11 @@ type Slip = {
   gross: number;
   bp: number | null; // terRateBp, null for annual_recalculation
   pph: number;
+  /**
+   * Part of `pph` above the pay left: an employee receivable (B8). The slip's
+   * PPh 21 owed stays `pph` (the deposit); only `pph - receivable` is withheld.
+   */
+  receivable?: number;
   method?: "ter" | "annual_recalculation";
   ptkp?: string;
   position?: string | null;
@@ -306,13 +311,15 @@ function calculation(slip: Slip, dates: RunDates) {
       sourceId: null,
     },
   ];
-  if (slip.pph > 0)
+  const receivable = slip.receivable ?? 0;
+  const withheld = slip.pph - receivable;
+  if (withheld > 0)
     lines.push({
       componentCode: "PPH21",
       name: "PPh 21",
       category: "pph21",
       kind: "deduction",
-      amountIdr: slip.pph,
+      amountIdr: withheld,
       taxable: false,
       quantity: null,
       sourceId: null,
@@ -327,8 +334,8 @@ function calculation(slip: Slip, dates: RunDates) {
     periodEnd: dates.periodEnd,
     payDate: dates.payDate,
     grossIdr: slip.gross,
-    deductionsIdr: slip.pph,
-    netIdr: slip.gross - slip.pph,
+    deductionsIdr: withheld,
+    netIdr: slip.gross - withheld,
     pph21Idr: slip.pph,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
@@ -343,11 +350,12 @@ function calculation(slip: Slip, dates: RunDates) {
       terRateBp: method === "ter" ? slip.bp : null,
       taxableGrossIdr: slip.gross,
       pph21Idr: slip.pph,
-      pph21WithheldIdr: slip.pph,
+      pph21WithheldIdr: withheld,
       taxAllowanceIdr: 0,
       pph21EmployerBorneIdr: 0,
       pph21RefundIdr: 0,
       pph21EmployerRefundIdr: 0,
+      ...(receivable > 0 ? { pph21ReceivableIdr: receivable } : {}),
       noTaxIdSurchargeApplied: false,
       grossSchemeBaseIdr: slip.gross,
       employerSchemeBaseIdr: 0,
@@ -365,22 +373,23 @@ const STEPS = [
 function totalsFor(slips: Slip[]) {
   const gross = slips.reduce((sum, s) => sum + s.gross, 0);
   const pph = slips.reduce((sum, s) => sum + s.pph, 0);
-  const net = gross - pph;
+  const receivable = slips.reduce((sum, s) => sum + (s.receivable ?? 0), 0);
+  const net = gross - (pph - receivable);
   return {
     employeeCount: slips.length,
     grossIdr: gross,
-    deductionsIdr: pph,
+    deductionsIdr: pph - receivable,
     netIdr: net,
     bpjsEmployeeIdr: 0,
     bpjsCompanyIdr: 0,
     pph21Idr: pph,
-    pph21WithheldIdr: pph,
+    pph21WithheldIdr: pph - receivable,
     pph21EmployerBorneIdr: 0,
     pph21RefundIdr: 0,
     pph21EmployerRefundIdr: 0,
     pph21EmployerAllowanceRefundIdr: 0,
     loanRepaymentIdr: 0,
-    pph21ReceivableIdr: 0,
+    pph21ReceivableIdr: receivable,
     pph21ReceivableCollectedIdr: 0,
     otherDeductionsIdr: 0,
     customDeductionsIdr: 0,
@@ -1004,6 +1013,31 @@ describe("Coretax export: BPMP XML content", () => {
     const block = blocksByNik(xml).get(emp.nik!)!;
     expect(field(block, "Gross")).toBe("12500000");
     expect(field(block, "Rate")).toBe("4");
+  });
+
+  it("[coretax-receivable-deposit-is-t] a TER slip with an employee receivable (B8) still reports gross and rate: the tax Coretax derives (gross x rate) is the deposit T, never the smaller cash withheld", async () => {
+    const world = await makeWorld(digits(16));
+    const emp = await makeEmployee(world);
+    // 12.5M x 4% = 500_000 owed; only 380_000 withheld, 120_000 is a receivable.
+    await seedRun(world, "locked", [
+      { emp, gross: 12_500_000, bp: 400, pph: 500_000, receivable: 120_000 },
+    ]);
+    const { xml } = await exportOk(world);
+    const block = blocksByNik(xml).get(emp.nik!)!;
+    expect(field(block, "Gross")).toBe("12500000");
+    expect(field(block, "Rate")).toBe("4");
+  });
+
+  it("[coretax-receivable-understated-refused] a slip whose PPh 21 owed is the cash withheld only (receivable left out, 380,000 instead of 500,000) is refused: the deposit would be short", async () => {
+    const world = await makeWorld(digits(16));
+    const emp = await makeEmployee(world);
+    await seedRun(world, "locked", [
+      { emp, gross: 12_500_000, bp: 400, pph: 380_000 },
+    ]);
+    const response = await exportTax(exporter, monthly(world));
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error?.code).toBe("PAYROLL_TAX_EXPORT_TER_MISMATCH");
+    expect(await exportCount(world.entityId)).toBe(0);
   });
 
   it("[coretax-half-up-rounding] a slip whose gross x rate ends in .5 (5,500,200 at 0.25% = 13,750.5) exports with the half_up amount 13,751", async () => {
