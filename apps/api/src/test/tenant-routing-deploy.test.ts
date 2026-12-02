@@ -27,6 +27,19 @@ describe("deployment tenant routing", () => {
     expect(unknown.body.error.code).toBe("TENANT_NOT_FOUND");
   });
 
+  it.each(["localhost", "127.0.0.1"])(
+    "legend-vq14 resolves the seeded local host %s for login challenges",
+    async (host) => {
+      const response = await agent(createApp())
+        .post(challengePath)
+        .set(originHeader)
+        .set("Host", host)
+        .send({ unexpected: true });
+      // Reaching body validation proves tenant resolution succeeded.
+      expect(response.status).toBe(422);
+    },
+  );
+
   it("legend-dno5 TEN-02 accepts SSR forwarded host only from a trusted proxy", async () => {
     const trusted = createApp();
     trusted.set("trust proxy", "loopback");
