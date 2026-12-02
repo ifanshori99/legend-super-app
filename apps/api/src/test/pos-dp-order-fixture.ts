@@ -7,13 +7,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { expect } from "vitest";
-import { createUlid, ulidToUuid } from "@starter/shared/core";
+import {
+  createUlid,
+  ulidToUuid,
+  type ScopedTenantContext,
+} from "@starter/shared/core";
 import { postingAccountRoleSchema } from "@starter/shared/accounting";
 import { eventEnvelopeSchema } from "@starter/shared/events";
-import type { ScopedTenantContext } from "@starter/shared/core/server";
 import { db } from "../db/index.ts";
 import { withTenant } from "../db/tenant.ts";
 import { deliverAutoJournalEvent } from "../services/accounting-auto-journal-consumer.ts";
+import { recordProviderRefundInTx } from "../services/payment-provider-partial-refund.ts";
 import { owner } from "./floor-test-helpers.ts";
 
 export type DepositFixtureTenant = {
@@ -264,4 +268,88 @@ export async function turnIntoDepositOrder(
     deliverAutoJournalEvent(scope, receiptEvent, tx, new Date()),
   );
   expect(receipt.status, JSON.stringify(receipt)).toBe("posted");
+}
+
+/**
+ * The cash tender of the paid order is rewritten as a captured QRIS tender on a
+ * paid intent, and the provider then returns `providerRefundIdr` of it on its
+ * own (outside the POS).
+ */
+export async function payViaProviderAndProviderRefund(
+  tenant: DepositFixtureTenant,
+  orderId: string,
+  providerRefundIdr: number,
+  paidIdr: number,
+): Promise<void> {
+  const { tenantId, outletId } = tenant;
+  const linkId = randomUUID();
+  const intentId = randomUUID();
+  const providerRef = `EV-${randomUUID().slice(0, 12)}`;
+  await asOwnerTenant(tenantId, async (client) => {
+    await client.query("SET LOCAL session_replication_role = replica");
+    await client.query(
+      `INSERT INTO payment_links
+         (id, tenant_id, outlet_id, token_hash, reference, subtotal_idr, total_idr, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, 'fixture')`,
+      [
+        linkId,
+        tenantId,
+        outletId,
+        randomUUID().replaceAll("-", "").padEnd(64, "0"),
+        `PR-${linkId.slice(0, 8)}`,
+        paidIdr,
+      ],
+    );
+    await client.query(
+      `INSERT INTO payment_intents
+         (id, tenant_id, outlet_id, payment_link_id, method, provider,
+          amount_idr, idempotency_key, status, instructions, expires_at, paid_at, provider_ref)
+       VALUES ($1, $2, $3, $4, 'qris', 'doit', $5, $6, 'paid',
+               '{"method":"qris","qrPayload":"00020101021226TEST","issuer":null}',
+               now() + interval '1 hour', now(), $7)`,
+      [
+        intentId,
+        tenantId,
+        outletId,
+        linkId,
+        paidIdr,
+        `pr-${intentId}`,
+        providerRef,
+      ],
+    );
+    await client.query(
+      `INSERT INTO payment_evidence
+         (tenant_id, outlet_id, payment_intent_id, provider, provider_ref, method,
+          source, amount_idr, received_at)
+       VALUES ($1, $2, $3, 'doit', $4, 'qris', 'verified_webhook', $5, now())`,
+      [tenantId, outletId, intentId, providerRef, paidIdr],
+    );
+    await client.query(
+      `UPDATE pos_order_tenders
+          SET method = 'qris', provider = 'doit', received_idr = NULL,
+              change_idr = NULL, payment_intent_id = $3
+        WHERE tenant_id = $1 AND order_id = $2 AND status = 'captured'
+          AND method = 'cash'`,
+      [tenantId, ulidToUuid(orderId), intentId],
+    );
+  });
+  const context = tenant.scope();
+  const recorded = await withTenant(db, context, (tx) =>
+    recordProviderRefundInTx(
+      tx,
+      context,
+      {
+        provider: "doit",
+        providerRefundId: `rf_${randomUUID().slice(0, 12)}`,
+        refundIdKind: "provider",
+        providerPaymentRef: providerRef,
+        amountIdr: providerRefundIdr,
+        source: "payment_webhook",
+        expectedIntentId: intentId,
+        force: true,
+      },
+      new Date(),
+    ),
+  );
+  expect(recorded.status, "the provider refund was recorded").toBe("recorded");
 }

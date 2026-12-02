@@ -11,6 +11,7 @@
 //     SHA-256) opens nothing any more, its QR still does.
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { tenantIdSchema, ulidToUuid, userIdSchema } from "@starter/shared/core";
 import {
@@ -19,6 +20,7 @@ import {
 } from "@starter/shared/core/server";
 import { db } from "../db/index.ts";
 import { withTenant } from "../db/tenant.ts";
+import { wfcSeatReservations } from "../db/schema/wfc-seat.ts";
 import { setStaffPin } from "../services/device-pin.service.ts";
 import {
   providerCutLeftIdr,
@@ -27,7 +29,13 @@ import {
 import { depositShareOfRefundIdr } from "../services/pos-deposit-refund.ts";
 import { recordProviderRefundInTx } from "../services/payment-provider-partial-refund.ts";
 import { createPosOverride } from "../services/staff-override.service.ts";
+import {
+  grantWfcCredit,
+  wfcCreditBalance,
+} from "../services/wfc-credit.service.ts";
+import { wfcBusinessDate } from "../services/wfc-settings.ts";
 import { agent, originHeader, signUp } from "./helpers.ts";
+import { seedMember } from "./member-loyalty-helpers.ts";
 import { turnIntoDepositOrder as turnIntoDepositOrderOf } from "./pos-dp-order-fixture.ts";
 import {
   PIN,
@@ -1064,5 +1072,154 @@ describe("F6a door PIN digest", () => {
       qrToken: fresh.qrToken,
     });
     expect(byQr.status, JSON.stringify(byQr.body)).toBe(200);
+  });
+});
+
+// ---- A ticket bill paid partly with WFC credit (legend-5t35t) -------------------
+
+describe("F6a a ticket bill paid partly with WFC credit", () => {
+  const CREDIT_IDR = 20_000;
+
+  /**
+   * Coffee (Rp25.000 + PBJT) and a ticket on one bill; the coffee is paid with
+   * the member's WFC credit, the rest in cash. The claim is seeded the way the
+   * W11 tests do (checked in, slot around the database clock) and granted by
+   * the real service.
+   */
+  async function creditAndTicketBill() {
+    const { tenantId, outletId } = {
+      tenantId: world.tenant.tenantId,
+      outletId: world.outletA,
+    };
+    await owner.query(
+      "UPDATE menu_items SET station_type = 'coffee_bar' WHERE id = $1",
+      [world.kopiId],
+    );
+    const member = await seedMember(tenantId);
+    const scope = establishScopedTenantContext(sessionContext(), {
+      kind: "tenant",
+    });
+    const claimId = randomUUID();
+    const date = await withTenant(db, scope, (tx) =>
+      wfcBusinessDate(tx, scope, outletId, new Date()),
+    );
+    await asOwnerTenant(tenantId, async (client) => {
+      await client.query("SET LOCAL session_replication_role = replica");
+      await client.query(
+        `INSERT INTO wfc_seat_reservations
+           (id, tenant_id, outlet_id, seat_id, product_id, customer_profile_id, kind, access,
+            business_date, slot, status, seat_fee_idr, credit_idr, price_idr, settings_version_id,
+            floor_per_hour_idr, paid_idr, refunded_idr, payment_link_id, payment_link_expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'seat_reservation', 'all_day', $7,
+                 tstzrange(clock_timestamp() - interval '30 minutes',
+                           clock_timestamp() + interval '30 minutes', '[)'),
+                 'checked_in', 100000, $8, $9, $10, 10000, $9, 0, $11, clock_timestamp() + interval '1 day')`,
+        [
+          claimId,
+          tenantId,
+          outletId,
+          randomUUID(),
+          randomUUID(),
+          member.id,
+          date,
+          CREDIT_IDR,
+          100_000 + CREDIT_IDR,
+          randomUUID(),
+          randomUUID(),
+        ],
+      );
+    });
+    await withTenant(db, scope, async (tx) => {
+      const [claim] = await tx
+        .select()
+        .from(wfcSeatReservations)
+        .where(eq(wfcSeatReservations.id, claimId));
+      await grantWfcCredit(tx, claim!);
+    });
+    const created = await post("", {
+      channel: "pos",
+      serviceType: "takeaway",
+      items: [
+        { menuItemId: world.kopiId, quantity: 1, modifierIds: [] },
+        { menuItemId: ticketItem, quantity: 1, modifierIds: [] },
+      ],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBeLessThan(300);
+    const orderId = (created.body.data as OrderView).id;
+    await asOwnerTenant(tenantId, (client) =>
+      client.query(
+        `UPDATE orders
+            SET customer_profile_id = $3, customer_attached_via = 'member_qr',
+                customer_attached_at = now()
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, ulidToUuid(orderId), member.id],
+      ),
+    );
+    let order = await readOrder(orderId);
+    if (order.status === "draft") {
+      const submitted = await post(`/${orderId}/submit`, {
+        expectedStatus: order.status,
+      });
+      expect(submitted.status, JSON.stringify(submitted.body)).toBe(200);
+      order = await readOrder(orderId);
+    }
+    const credit = await post(`/${orderId}/tenders`, {
+      method: "wfc_credit",
+      expectedStatus: order.status,
+    });
+    expect(credit.status, JSON.stringify(credit.body)).toBe(201);
+    order = await readOrder(orderId);
+    const cash = await post(`/${orderId}/tenders`, {
+      method: "cash",
+      receivedIdr: MIXED_TOTAL_IDR,
+      expectedStatus: order.status,
+    });
+    expect(cash.status, JSON.stringify(cash.body)).toBe(201);
+    order = await readOrder(orderId);
+    const done = await post(`/${orderId}/complete`, {
+      expectedStatus: order.status,
+    });
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    const lineOf = (menuItemId: string) =>
+      order.items.find((item) => item.menuItemId === menuItemId)!.id;
+    const balance = () =>
+      withTenant(db, scope, (tx) => wfcCreditBalance(tx, tenantId, claimId));
+    return {
+      orderId,
+      kopi: lineOf(world.kopiId),
+      ticketLine: lineOf(ticketItem),
+      balance,
+    };
+  }
+
+  it("F6A-40 the ticket is taken back in full from the cash, the coffee's credit is never paid back, and no more than the cash goes out", async () => {
+    const bill = await creditAndTicketBill();
+    const ticket = await linkTicket(bill.orderId, bill.ticketLine);
+    const cashIdr = MIXED_TOTAL_IDR - CREDIT_IDR;
+    expect(await bill.balance()).toBe(0);
+    // The ticket's full value comes out of the cash tender.
+    const taken = await refund(
+      bill.orderId,
+      [bill.ticketLine],
+      TICKET_TOTAL_IDR,
+    );
+    expect(taken.status, JSON.stringify(taken.body)).toBeLessThan(300);
+    expect(await statusOf(ticket)).toBe("refunded");
+    expect(await refundedIdr(bill.orderId)).toBe(TICKET_TOTAL_IDR);
+    // The coffee holds 27.500, of which 20.000 was credit: only the 7.500 of
+    // cash left may go back, and asking the whole line is refused (409).
+    const whole = await refund(bill.orderId, [bill.kopi], KOPI_TOTAL_IDR);
+    expect(whole.status, JSON.stringify(whole.body)).toBe(409);
+    expect(errorCode(whole.body)).toBe("REFUND_WFC_CREDIT_UNSUPPORTED");
+    expect(await refundedIdr(bill.orderId)).toBe(TICKET_TOTAL_IDR);
+    const rest = await refund(
+      bill.orderId,
+      [bill.kopi],
+      cashIdr - TICKET_TOTAL_IDR,
+    );
+    expect(rest.status, JSON.stringify(rest.body)).toBeLessThan(300);
+    // Never more than the cash the guest paid, and the credit stays spent.
+    expect(await refundedIdr(bill.orderId)).toBe(cashIdr);
+    expect(await bill.balance()).toBe(0);
   });
 });
