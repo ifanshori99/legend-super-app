@@ -70,8 +70,8 @@ export type HeldIssuesOptions = {
  * filed a refund for (a partial index, and only the few still waiting), not from
  * every hold ever closed; each such issue reaches its holds by one index probe
  * per way its order is tied to a payment (a UNION of branches, not an OR join);
- * the audit rows are read only for issues that have a hold, and the replay
- * failure only from the held row onward. Newest held first; `after` is the
+ * the audit rows are read only for issues that have a hold, in one pass for all
+ * of them, and the replay failure only from the held row onward. Newest held first; `after` is the
  * keyset of the last row seen.
  */
 export function heldIssuesQuery(tenantId: string, options: HeldIssuesOptions) {
@@ -121,43 +121,48 @@ export function heldIssuesQuery(tenantId: string, options: HeldIssuesOptions) {
               ON h.tenant_id = c.tenant_id AND h.payment_intent_id = c.payment_intent_id
            WHERE c.tenant_id = ${tenantId} AND c.order_id = o.id
         ) h
-    ), blocked AS (
-      SELECT d.issue_id, b.held_at, b.wanted_idr, f.replay_failed
-        FROM (SELECT DISTINCT issue_id, since FROM rel) d
-        JOIN LATERAL (
-          SELECT a.created_at AS held_at,
-                 a.event->'maskedChanges'->'after'->>'blockedReason' AS reason,
-                 coalesce(
-                   (a.event->'maskedChanges'->'after'->>'wantedIdr')::bigint,
-                   (SELECT x.amount_idr FROM payment_refunds x
-                     WHERE x.tenant_id = ${tenantId}
-                       AND x.order_issue_id = d.issue_id
-                       AND x.status = 'failed'
-                     ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
-                   0) AS wanted_idr
-            FROM audit_logs a
-           WHERE a.tenant_id = ${tenantId}
-             -- Written after the issue was resolved: bounds the scan to one issue.
-             AND a.created_at >= d.since - interval '1 day'
-             AND a.event->>'objectId' = d.issue_id::text
-             AND a.event->>'action' IN (${AUDIT_BLOCKED}, ${AUDIT_REFILE_BLOCKED})
-           ORDER BY a.created_at DESC, a.id DESC
-           LIMIT 1
-        ) b ON b.reason = ${HELD_BLOCK}
-        CROSS JOIN LATERAL (
-          -- A replay failure counts only when it is not older than the held row.
-          SELECT EXISTS (
-            SELECT 1
-              FROM audit_logs a
-             WHERE a.tenant_id = ${tenantId}
-               AND a.created_at >= b.held_at
-               AND a.event->>'objectId' = d.issue_id::text
-               AND a.event->>'action' = ${AUDIT_REPLAY_FAILED}
-          ) AS replay_failed
-        ) f
+    ), cases AS MATERIALIZED (
+      SELECT DISTINCT issue_id, since FROM rel
+    ), latest_block AS MATERIALIZED (
+      -- The latest block row of each issue, every issue in one pass over the
+      -- audit rows of the window (not one range scan per issue: the audit
+      -- table is row level secured, so no index on the object id can serve).
+      SELECT DISTINCT ON (c.issue_id) c.issue_id, a.created_at, a.event
+        FROM cases c
+        JOIN audit_logs a
+          ON a.tenant_id = ${tenantId}
+         -- Written after the issue was resolved: bounds the scan to one issue.
+         AND a.created_at >= c.since - interval '1 day'
+         AND a.event->>'objectId' = c.issue_id::text
+         AND a.event->>'action' IN (${AUDIT_BLOCKED}, ${AUDIT_REFILE_BLOCKED})
+       WHERE a.created_at >= (SELECT min(since) FROM cases) - interval '1 day'
+       ORDER BY c.issue_id, a.created_at DESC, a.id DESC
+    ), blocked AS MATERIALIZED (
+      SELECT b.issue_id, b.created_at AS held_at,
+             b.event->'maskedChanges'->'after'->>'blockedReason' AS reason,
+             coalesce(
+               (b.event->'maskedChanges'->'after'->>'wantedIdr')::bigint,
+               (SELECT x.amount_idr FROM payment_refunds x
+                 WHERE x.tenant_id = ${tenantId}
+                   AND x.order_issue_id = b.issue_id
+                   AND x.status = 'failed'
+                 ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
+               0) AS wanted_idr
+        FROM latest_block b
+    ), failed AS (
+      -- A replay failure counts only when it is not older than the held row.
+      SELECT DISTINCT k.issue_id
+        FROM blocked k
+        JOIN audit_logs a
+          ON a.tenant_id = ${tenantId}
+         AND a.created_at >= k.held_at
+         AND a.event->>'objectId' = k.issue_id::text
+         AND a.event->>'action' = ${AUDIT_REPLAY_FAILED}
+       WHERE k.reason = ${HELD_BLOCK}
+         AND a.created_at >= (SELECT min(held_at) FROM blocked)
     ), held AS (
       SELECT r.issue_id, r.order_id, r.outlet_id,
-             k.held_at, k.wanted_idr, k.replay_failed,
+             k.held_at, k.wanted_idr, (f.issue_id IS NOT NULL) AS replay_failed,
              (array_agg(r.hold_id ORDER BY r.flagged_at, r.hold_id)
                 FILTER (WHERE r.resolved_at IS NULL))[1] AS open_hold_id,
              (array_agg(r.hold_id ORDER BY r.resolved_at DESC, r.hold_id DESC)
@@ -166,9 +171,10 @@ export function heldIssuesQuery(tenantId: string, options: HeldIssuesOptions) {
                 FILTER (WHERE r.resolved_at IS NOT NULL))[1] AS closed_intent_id,
              extract(epoch FROM now() - max(r.resolved_at)) AS closed_ago
         FROM rel r
-        JOIN blocked k ON k.issue_id = r.issue_id
+        JOIN blocked k ON k.issue_id = r.issue_id AND k.reason = ${HELD_BLOCK}
+        LEFT JOIN failed f ON f.issue_id = r.issue_id
        GROUP BY r.issue_id, r.order_id, r.outlet_id, k.held_at, k.wanted_idr,
-                k.replay_failed
+                f.issue_id
     )
     SELECT issue_id::text AS issue_id, order_id::text AS order_id,
            outlet_id::text AS outlet_id, held_at, wanted_idr::int AS wanted_idr,

@@ -38,7 +38,7 @@ import { establishTenantContext } from "@starter/shared/core/server";
 import { tenantIdSchema, type ScopedTenantContext } from "@starter/shared/core";
 
 let w: World;
-/** One order in a hundred is seeded in bulk: multiples of 20 keep the mix exact. */
+/** Orders seeded in bulk: a multiple of 100 keeps the mix of kinds exact. */
 const BULK = 4_000;
 const NOISE_PER_ISSUE = 8;
 
@@ -185,13 +185,14 @@ async function loadInsertable() {
 }
 
 /**
- * Seeds `count` ORD-09 issues around the templates, in kinds of 20:
- * 0-11 filed, 12-13 rejected, 14 re-blocked for another reason, 15 held then
- * re-blocked, 16 held (hold closed a day ago, a replay failure before the
- * held row), 17 held (hold closed "in the future": inside the grace, replay failed after), 18 held
- * (open hold), 19 held (open and closed hold). `link` (count/20 steps over 0-4)
- * picks how the order reaches its payment: intent on the order, order on the
- * intent, payment link, issue charge, or all four.
+ * Seeds `count` ORD-09 issues around the templates. Per hundred, by kind:
+ * 85 filed (0-11), 5 rejected (12-13), 2 re-blocked for another reason (14),
+ * 1 held then re-blocked (15), 1 held with the hold closed a day ago and a
+ * replay failure before the held row (16), 1 held with a hold closed inside
+ * the grace and a replay failure after the held row (17), 2 held with an open
+ * hold (18), 3 held with an open and a closed hold (19). `link` picks how the
+ * order reaches its payment: intent on the order, order on the intent,
+ * payment link, issue charge, or all four.
  */
 async function seedBulk(tpl: Template, count: number, financeUserId: string) {
   const client: PoolClient = await owner.connect();
@@ -202,7 +203,11 @@ async function seedBulk(tpl: Template, count: number, financeUserId: string) {
     const t = w.tenant.tenantId;
     await client.query(
       `CREATE TEMP TABLE nu_seed ON COMMIT DROP AS
-       SELECT g AS k, g % 20 AS kind, (g / 20) % 5 AS link,
+       SELECT g AS k, CASE WHEN g % 100 < 85 THEN g % 12 WHEN g % 100 < 90 THEN 12 + g % 2
+                   WHEN g % 100 < 92 THEN 14 WHEN g % 100 = 92 THEN 15
+                   WHEN g % 100 = 93 THEN 16 WHEN g % 100 = 94 THEN 17
+                   WHEN g % 100 < 97 THEN 18 ELSE 19 END AS kind,
+              (g / 100) % 5 AS link,
               gen_random_uuid() AS oid, gen_random_uuid() AS pid,
               gen_random_uuid() AS iid, gen_random_uuid() AS hid,
               gen_random_uuid() AS h2id, gen_random_uuid() AS lid,
@@ -246,7 +251,7 @@ async function seedBulk(tpl: Template, count: number, financeUserId: string) {
         id: "s.iid",
         order_id: "s.oid",
         order_item_id: "s.item",
-        idempotency_key: "'nu06m-' || s.k",
+        idempotency_key: "'nu06m-' || s.k || '-' || s.kind",
         created_at: "s.resolved - interval '1 hour'",
         resolved_at: "s.resolved",
         refund_rejected_at:
@@ -551,7 +556,7 @@ const kindOf = async (issueIds: string[]) => {
   return new Map(
     rows.map((row) => [
       row.id,
-      row.key.startsWith("nu06m-") ? Number(row.key.slice(6)) % 20 : -1,
+      row.key.startsWith("nu06m-") ? Number(row.key.split("-")[2]) : -1,
     ]),
   );
 };
@@ -560,7 +565,7 @@ describe("legend-nu06m held-issues cost", () => {
   it("HC-1 the new statement returns what the old one returned, for every option the readers use", async () => {
     const newest = await bothRows({ limit: 100_000 });
     // Held: kinds 16-19 of the bulk seed and the template's own held issue.
-    expect(newest.before).toHaveLength(BULK / 5 + 1);
+    expect(newest.before).toHaveLength((BULK * 7) / 100 + 1);
     expect(newest.after).toEqual(newest.before);
 
     const kinds = await kindOf(newest.after.map((row) => String(row.issue_id)));
@@ -571,13 +576,13 @@ describe("legend-nu06m held-issues cost", () => {
     }
     expect([...byKind.entries()].sort()).toEqual([
       [-1, 1],
-      [16, BULK / 20],
-      [17, BULK / 20],
-      [18, BULK / 20],
-      [19, BULK / 20],
+      [16, BULK / 100],
+      [17, BULK / 100],
+      [18, (BULK * 2) / 100],
+      [19, (BULK * 3) / 100],
     ]);
     const failed = newest.after.filter((row) => row.replay_failed === true);
-    expect(failed).toHaveLength(BULK / 20);
+    expect(failed).toHaveLength(BULK / 100);
     expect(
       failed.every((row) => kinds.get(String(row.issue_id)) === 17),
     ).toBe(true);
@@ -620,7 +625,7 @@ describe("legend-nu06m held-issues cost", () => {
       onlyReplayable: true,
     });
     // Closed holds only, past the grace: kind 16 (kind 17 is inside the grace).
-    expect(replayable.after).toHaveLength(BULK / 20);
+    expect(replayable.after).toHaveLength(BULK / 100);
   }, 300_000);
 
   it("HC-2 on thousands of closed holds and audit rows the new statement reads a fraction of the pages", async () => {
@@ -646,7 +651,7 @@ describe("legend-nu06m held-issues cost", () => {
     const rows = await withTenant(db, context, (tx) =>
       heldIssues(tx, tenantId(), { limit: 100_000 }),
     );
-    expect(rows).toHaveLength(BULK / 5 + 1);
+    expect(rows).toHaveLength((BULK * 7) / 100 + 1);
     expect(HELD_REPLAY_GRACE_SECONDS).toBe(120);
   });
 });

@@ -1,4 +1,3 @@
-import { sql } from "drizzle-orm";
 import {
   foreignKey,
   index,
@@ -36,15 +35,5 @@ export const auditLogs = pgTable(
       foreignColumns: [outlets.tenantId, outlets.id],
     }),
     index("audit_logs_retention_idx").on(table.tenantId, table.createdAt),
-    // legend-nu06m: the audit rows of one object (an order issue, a hold, ...)
-    // without walking the tenant's whole time range; the held ORD-09 refund
-    // sweep and list read the latest block row of one issue at a time.
-    index("audit_logs_object_idx")
-      .on(
-        table.tenantId,
-        sql`(${table.event}->>'objectId')`,
-        table.createdAt,
-      )
-      .where(sql`${table.event}->>'objectId' IS NOT NULL`),
   ],
 );
