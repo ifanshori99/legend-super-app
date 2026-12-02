@@ -106,6 +106,7 @@ import {
   ticketRefundRoomIdr,
 } from "./facility-pos-tickets.ts";
 import {
+  depositShareOfHeldIdr,
   depositShareOfRefundIdr,
   depositRefundedByPosRefund,
   depositRefundedOfOrder,
@@ -1390,13 +1391,27 @@ export async function refundPosOrder(
         const paidIn = paid + Number(order.depositAppliedIdr);
         if (input.amountIdr > paidIn - refunded - depositRefunded)
           throw new PosError("REFUND_EXCEEDS_PAID");
-        depositRefundIdr = depositShareOfRefundIdr({
-          amountIdr: input.amountIdr,
-          posRefundedIdr: posRefunded,
-          depositRefundedIdr: depositRefunded,
-          depositAppliedIdr: Number(order.depositAppliedIdr),
-          paidInIdr: paidIn,
-        });
+        // legend-5t35t: money that already went back elsewhere (the provider,
+        // a voucher or a recovery refund) left the cash side whole, so the
+        // deposit share is taken in proportion to what the order still holds
+        // (cash room plus deposit left), never to the original paid-in.
+        depositRefundIdr =
+          providerOutIdr > 0 || recoveryGivenIdr > 0
+            ? depositShareOfHeldIdr({
+                amountIdr: input.amountIdr,
+                roomIdr,
+                depositLeftIdr: Math.max(
+                  0,
+                  Number(order.depositAppliedIdr) - depositRefunded,
+                ),
+              })
+            : depositShareOfRefundIdr({
+                amountIdr: input.amountIdr,
+                posRefundedIdr: posRefunded,
+                depositRefundedIdr: depositRefunded,
+                depositAppliedIdr: Number(order.depositAppliedIdr),
+                paidInIdr: paidIn,
+              });
         payout = input.amountIdr - depositRefundIdr;
         if (payout === 0) goodsReturnOnly = true;
       }
@@ -1443,11 +1458,12 @@ export async function refundPosOrder(
                 ),
         });
       }
-      if (
+      // The cash was cut by money that went back elsewhere (the provider, a
+      // voucher or a recovery refund): the cut path.
+      const cutPath =
         !promoApplication &&
-        (recoveryGivenIdr > 0 || (providerCutIdr > 0 && ticketReturned)) &&
-        payout + depositRefundIdr > 0
-      ) {
+        (recoveryGivenIdr > 0 || (providerCutIdr > 0 && ticketReturned));
+      if (cutPath && payout + depositRefundIdr > 0) {
         const askedIdr = payout + depositRefundIdr;
         payout = Math.min(payout, roomIdr);
         // A deposit order: the line room holds the cash payout and the deposit
@@ -1470,9 +1486,10 @@ export async function refundPosOrder(
           );
           // legend-rblj8: a returned ticket line on a deposit order takes its
           // deposit share from the lines' net value (what the refusal states),
-          // not from the amount typed: typing the stated minimum then returns
-          // exactly that minimum and leaves no deposit behind without a way
-          // back. The cash is still cut to the room below.
+          // not from the amount typed, and in proportion to the money the order
+          // still holds (cash room plus deposit left): the provider's money
+          // left the cash side whole, so it does not shrink the deposit part.
+          // The cash is still cut to the room below.
           if (
             ticketReturned &&
             tickets.hadIssuedTicket &&
@@ -1492,16 +1509,14 @@ export async function refundPosOrder(
                 tickets.refundedItemIds.map((itemId) => ({ itemId })),
               ) - providerCutIdr,
             );
-            depositRefundIdr = Math.min(
-              ticketNetIdr,
-              depositShareOfRefundIdr({
-                amountIdr: ticketNetIdr,
-                posRefundedIdr: posRefunded,
-                depositRefundedIdr: depositRefunded,
-                depositAppliedIdr: Number(order.depositAppliedIdr),
-                paidInIdr: paid + Number(order.depositAppliedIdr),
-              }),
-            );
+            depositRefundIdr = depositShareOfHeldIdr({
+              amountIdr: ticketNetIdr,
+              roomIdr,
+              depositLeftIdr: Math.max(
+                0,
+                Number(order.depositAppliedIdr) - depositRefunded,
+              ),
+            });
             payout = Math.min(
               Math.max(0, askedIdr - depositRefundIdr),
               roomIdr,
@@ -1607,16 +1622,22 @@ export async function refundPosOrder(
             depositShareIdr:
               promoApplication || depositLeftIdr === 0
                 ? depositLeftIdr
-                : Math.min(
-                    ticketLinesIdr,
-                    depositShareOfRefundIdr({
+                : cutPath
+                  ? depositShareOfHeldIdr({
                       amountIdr: ticketLinesIdr,
-                      posRefundedIdr: posRefunded,
-                      depositRefundedIdr: depositRefunded,
-                      depositAppliedIdr: Number(order.depositAppliedIdr),
-                      paidInIdr,
-                    }),
-                  ),
+                      roomIdr,
+                      depositLeftIdr,
+                    })
+                  : Math.min(
+                      ticketLinesIdr,
+                      depositShareOfRefundIdr({
+                        amountIdr: ticketLinesIdr,
+                        posRefundedIdr: posRefunded,
+                        depositRefundedIdr: depositRefunded,
+                        depositAppliedIdr: Number(order.depositAppliedIdr),
+                        paidInIdr,
+                      }),
+                    ),
           }),
           namedRoomIdr: Math.max(
             0,

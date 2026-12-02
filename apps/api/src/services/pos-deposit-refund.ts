@@ -72,6 +72,28 @@ export function depositShareOfRefundIdr(input: {
   );
 }
 
+/**
+ * legend-5t35t: the deposit share of `amountIdr` taken out of the money the
+ * order still holds (cash room plus deposit left), for a refund whose cash was
+ * already cut by money that went back elsewhere (the provider, vouchers). The
+ * share is proportional to what is held now, never above the deposit left.
+ */
+export function depositShareOfHeldIdr(input: {
+  amountIdr: number;
+  roomIdr: number;
+  depositLeftIdr: number;
+}): number {
+  const left = Math.max(0, input.depositLeftIdr);
+  const held = Math.max(0, input.roomIdr) + left;
+  if (held <= 0 || left <= 0) return 0;
+  return Math.min(
+    left,
+    Number(
+      (BigInt(Math.max(0, input.amountIdr)) * BigInt(left)) / BigInt(held),
+    ),
+  );
+}
+
 /** Deposit part each POS refund of the order released, keyed by refund id. */
 export async function depositRefundedByPosRefund(
   tx: Tx,
