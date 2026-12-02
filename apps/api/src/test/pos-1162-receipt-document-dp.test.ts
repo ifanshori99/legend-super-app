@@ -307,4 +307,65 @@ describe("legend-j772n dokumen POS dengan DP", () => {
     expectBalanced(invoice, order.total, order.total);
     expect(invoice.tenders).toEqual([]);
   });
+
+  // A return changes neither the sale's tenders nor its DP: the document keeps
+  // the sale's own balanced shape, and the cash returned is bounded by the
+  // cash tender (never more than was paid, DP never refunded as cash).
+  for (const [label, share] of [
+    ["sebagian", 0.5],
+    ["penuh", 1],
+  ] as const) {
+    it(`retur ${label} pada penjualan ber-DP: dokumen tetap seimbang, tender tidak ganda`, async () => {
+      const dp = 10_000;
+      const order = await completedOrder(dp);
+      const cash = order.total - dp;
+      const returned = Math.floor(cash * share);
+      expect(returned).toBeGreaterThan(0);
+      await owner.query(
+        `INSERT INTO pos_order_refunds (tenant_id, outlet_id, order_id, amount_idr,
+            reason, reason_note, lines, requested_by, approved_by, approval_request_id,
+            refunded_at)
+         VALUES ($1, $2, $3, $4, 'customer_cancelled', 'Uji', $5::jsonb,
+                 'kasir-uji', 'supervisor-uji', $6, now())`,
+        [
+          w.tenant.tenantId,
+          w.tenant.outletId,
+          toUuid(order.orderId),
+          returned,
+          JSON.stringify([
+            { method: "cash", amountIdr: returned, reference: null },
+          ]),
+          randomUUID(),
+        ],
+      );
+      const receipt = await getReceiptDocument(
+        context(),
+        outletId(),
+        order.receiptId,
+        "receipt",
+      );
+      expectBalanced(receipt, order.total, dp);
+      expect(receipt.tenders).toHaveLength(1);
+      expect(receipt.tenders[0]).toMatchObject({
+        method: "cash",
+        amountIdr: cash,
+      });
+      const invoice = await createInvoice(
+        context(),
+        caller(),
+        outletId(),
+        order.orderId,
+        {
+          billedTo: {
+            name: "PT Uji Legend",
+            address: "Jl. Uji No. 1, Jakarta",
+          },
+          dueDate: "2026-12-31",
+          idempotencyKey: randomUUID(),
+        },
+      );
+      expectBalanced(invoice, order.total, dp);
+      expect(invoice.paymentStatus).toBe("refunded");
+    });
+  }
 });
