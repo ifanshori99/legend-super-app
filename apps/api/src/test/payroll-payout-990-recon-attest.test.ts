@@ -594,7 +594,7 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
     await expectNotFlagged(w.itemId, "withdrawn proposal, clock stepped back");
   });
 
-  it("[legend-r8nas-resolve-withdrawn-propose-forged-item] A proposes, withdraws, B proposes, the owner points the item at A's withdrawn proposal, B approves: flagged attestation_count", async () => {
+  it("[legend-r8nas-resolve-withdrawn-propose-forged-item] A proposes, withdraws, B proposes, the owner points the item at A's withdrawn proposal, B approves: refused (PAYOUT-71)", async () => {
     // Control for the standing-proposal choice: the recon must not pick the
     // withdrawn proposal just because it matches the (forged) item row.
     const w = await exportedBatch();
@@ -621,12 +621,23 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
       );
       expect(moved.rowCount, "premise: item pointed at A's proposal").toBe(1);
     });
-    await W.resolve(w.batchId, [w.itemId], "failed", APP3, evidenceA);
-    expect((await itemOf(w.itemId)).status, "premise: failed").toBe("failed");
-    await runRecon();
-    await expectFlagged(w.itemId, "approve over a withdrawn proposal", {
-      reason: "attestation_count",
-    });
+    // legend-0uroq: the approve itself refuses a proposal the withdrawal took
+    // back (PAYOUT-71), before the recon has to flag it. The driver wraps the
+    // database error: the code is on its cause.
+    const refused = await W.resolve(
+      w.batchId,
+      [w.itemId],
+      "failed",
+      APP3,
+      evidenceA,
+    ).then(
+      () => null,
+      (error: unknown) => error as { cause?: { message?: string } },
+    );
+    expect(refused?.cause?.message ?? "", "approve refused").toMatch(
+      /PAYOUT-71/,
+    );
+    expect((await itemOf(w.itemId)).status, "slip stays held").toBe("exported");
   });
 
   it("[legend-5p09a-withdrawn-revived] A proposes and withdraws, nobody proposes again, the owner writes A's proposal back on the item: flagged attestation_count (the approve is held by the recon)", async () => {
@@ -654,7 +665,8 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
     await expectFlagged(w.itemId, "revived proposal", {
       reason: "attestation_count",
     });
-    // The recon hold (PAYOUT-62) refuses the approve; the item then stays
+    // The approve refuses the revived proposal itself (PAYOUT-71, legend-0uroq;
+    // before it, only the recon hold PAYOUT-62 did); the item then stays
     // flagged on the next night run.
     // The driver wraps the database error: the code is on its cause.
     const refused = await W.resolve(
@@ -668,7 +680,7 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
       (error: unknown) => error as { cause?: { message?: string } },
     );
     expect(refused?.cause?.message ?? "", "approve refused").toMatch(
-      /PAYOUT-62/,
+      /PAYOUT-71/,
     );
     await runRecon();
     await expectFlagged(w.itemId, "revived proposal after a refused approve", {
