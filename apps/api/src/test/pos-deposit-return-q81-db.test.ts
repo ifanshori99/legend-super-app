@@ -1263,8 +1263,10 @@ async function refundJournals(orderId: string) {
   const deliver = async (
     event: ReturnType<typeof eventEnvelopeSchema.parse>,
   ) => {
+    // DB clock, not the application clock.
+    const { rows: clock } = await owner.query<{ now: Date }>("SELECT now()");
     const result = await withTenant(db, tenantScope(), (tx) =>
-      deliverAutoJournalEvent(tenantScope(), event, tx, new Date()),
+      deliverAutoJournalEvent(tenantScope(), event, tx, clock[0]!.now),
     );
     expect(result.status, JSON.stringify(result)).toMatch(/posted/);
     return (result as { journalEntryId: string }).journalEntryId;
@@ -1378,13 +1380,16 @@ describe("legend-h90tc returns of a DP order: guest never gets more than tender 
 
   it("h90tc-02: asking for more than the item is worth never returns more than the item (and never more than the bill)", async () => {
     const sale = await depositSale();
-    await returnItem(sale, sale.itemA, 80_000);
+    const first = await returnItem(sale, sale.itemA, 80_000);
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
     const afterOne =
       (await tenderRefundTotal(sale.orderId)) + (await dpTotal(sale.intentId));
     expect(afterOne).toBeLessThanOrEqual(40_000);
-    await returnItem(sale, sale.itemB, 1_000_000);
+    const second = await returnItem(sale, sale.itemB, 1_000_000);
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
     const afterTwo =
       (await tenderRefundTotal(sale.orderId)) + (await dpTotal(sale.intentId));
+    expect(afterTwo - afterOne).toBeLessThanOrEqual(40_000);
     expect(afterTwo).toBeLessThanOrEqual(80_000);
     expect(await dpTotal(sale.intentId)).toBeLessThanOrEqual(50_000);
     expect(await tenderRefundTotal(sale.orderId)).toBeLessThanOrEqual(30_000);
@@ -1453,10 +1458,7 @@ describe("legend-h90tc returns of a DP order: guest never gets more than tender 
     expect(await refundedEvents(sale.orderId)).toHaveLength(1);
   });
 
-  it("h90tc-06: DP already refunded 20k elsewhere: the two returns together never pay the DP payer more than the 50k paid, nor the tender more than 30k", async () => {
-    // Assumption: with 30k of DP left a whole 25k correction may be allowed or
-    // refused (fail closed, DP_REFUND_SOURCE_UNVERIFIED); either is safe. What
-    // must hold is the cap, and a refused return leaves no row behind.
+  it("h90tc-06: DP already refunded 20k elsewhere: a return is refused 409 DP_REFUND_SOURCE_UNVERIFIED (CTO decision, fail closed) and leaves nothing behind", async () => {
     const sale = await depositSale();
     await asOwnerTenant((client) =>
       client.query(
@@ -1467,15 +1469,12 @@ describe("legend-h90tc returns of a DP order: guest never gets more than tender 
       ),
     );
     for (const item of [sale.itemA, sale.itemB]) {
-      const dpBefore = await dpTotal(sale.intentId);
-      const rowsBefore = (await refundRows(sale.orderId)).length;
       const response = await returnItem(sale, item);
-      if (response.status >= 400) {
-        expect(await dpTotal(sale.intentId)).toBe(dpBefore);
-        expect(await refundRows(sale.orderId)).toHaveLength(rowsBefore);
-      }
-      expect(await dpTotal(sale.intentId)).toBeLessThanOrEqual(50_000);
-      expect(await tenderRefundTotal(sale.orderId)).toBeLessThanOrEqual(30_000);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.error.code).toBe("DP_REFUND_SOURCE_UNVERIFIED");
+      expect(await dpTotal(sale.intentId)).toBe(20_000);
+      expect(await refundRows(sale.orderId)).toHaveLength(0);
+      expect(await refundedEvents(sale.orderId)).toHaveLength(0);
     }
   });
 
@@ -1498,6 +1497,14 @@ describe("legend-h90tc returns of a DP order: guest never gets more than tender 
     const [journal] = await refundJournals(sale.orderId);
     expect(creditOf(journal!, "cash_on_hand")).toBe(tenderPart);
     expect(creditOf(journal!, "customer_deposit")).toBe(dpPart);
+    const debitOf = (role: string) =>
+      journal!.find((line) => line.role === role)?.debit ?? 0;
+    expect(debitOf("sales_revenue")).toBe(Number(payload.grossSalesIdr));
+    expect(creditOf(journal!, "sales_discount")).toBe(
+      Number(payload.discountIdr),
+    );
+    expect(debitOf("service_charge")).toBe(Number(payload.serviceChargeIdr));
+    expect(debitOf("tax_payable_pbjt")).toBe(Number(payload.pbjtIdr));
     const debit = journal!.reduce((sum, line) => sum + line.debit, 0);
     const credit = journal!.reduce((sum, line) => sum + line.credit, 0);
     expect(debit).toBe(credit);
@@ -1519,5 +1526,24 @@ describe("legend-h90tc returns of a DP order: guest never gets more than tender 
       journals.reduce((sum, lines) => sum + creditOf(lines, "cash_on_hand"), 0),
     ).toBe(30_000);
     expect(await dpTotal(sale.intentId)).toBe(50_000);
+    // Debit side: revenue reversed equals the gross of the refund events, and
+    // every journal balances (debits == credits).
+    const gross = (await refundedEvents(sale.orderId)).reduce(
+      (sum, event) =>
+        sum +
+        Number((event.payload as { grossSalesIdr: number }).grossSalesIdr),
+      0,
+    );
+    expect(
+      journals.reduce(
+        (sum, lines) =>
+          sum + (lines.find((l) => l.role === "sales_revenue")?.debit ?? 0),
+        0,
+      ),
+    ).toBe(gross);
+    for (const lines of journals)
+      expect(lines.reduce((t, l) => t + l.debit, 0)).toBe(
+        lines.reduce((t, l) => t + l.credit, 0),
+      );
   });
 });
