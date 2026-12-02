@@ -948,6 +948,23 @@ export const posRefundItemSchema = z.strictObject({
 });
 export type PosRefundItem = z.infer<typeof posRefundItemSchema>;
 
+/**
+ * legend-4itg8: a WS-05 refund request the POS refund filed for its gateway
+ * (QRIS) part. Money moves only when finance approves it, so `pending` means
+ * "waiting for an admin". `status` is the status when the refund was created:
+ * a replay of the same idempotency key returns this snapshot, not the current
+ * status (read WS-05 or the follow-up list for that). Absent on refunds read
+ * back later.
+ */
+export const posRefundGatewayRefundSchema = z.strictObject({
+  refundId: uuidSchema,
+  amountIdr: positiveIdr,
+  status: z.enum(["pending", "approved", "completed", "failed"]),
+});
+export type PosRefundGatewayRefund = z.infer<
+  typeof posRefundGatewayRefundSchema
+>;
+
 export const posRefundSchema = z
   .strictObject({
     id: posRefundIdSchema,
@@ -965,6 +982,8 @@ export const posRefundSchema = z
     approvalRequestId: approvalRequestIdSchema.nullable(),
     overrideId: overrideIdSchema.nullable(),
     refundedAt: isoDateTimeSchema,
+    /** The gateway refund requests this refund filed (response only). */
+    gatewayRefunds: z.array(posRefundGatewayRefundSchema).optional(),
   })
   .superRefine((refund, ctx) => {
     const sum = refund.lines.reduce(

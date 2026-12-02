@@ -368,6 +368,48 @@ export type HeldRefundFollowupView = z.infer<
 >;
 
 /**
+ * legend-4itg8: why part of a POS refund's online (gateway) money is not paid
+ * back yet and no live WS-05 refund covers it. `cap_shortfall`: the refund cap
+ * left less than the POS refund asked for. `no_intent`: the gateway line names
+ * no payment intent, so no refund can be filed for it. `request_failed`: the
+ * refund filed for it was rejected, expired or failed.
+ */
+export const posGatewayRefundFollowupReasonSchema = z.enum([
+  "cap_shortfall",
+  "no_intent",
+  "request_failed",
+]);
+export type PosGatewayRefundFollowupReason = z.infer<
+  typeof posGatewayRefundFollowupReasonSchema
+>;
+
+/**
+ * One gateway part of a POS refund (per payment intent) the guest is still
+ * owed. Derived, never stored: it leaves the list when a live or completed
+ * refund covers the money (the system request itself, or one a person files
+ * for the intent after the POS refund). `owedIdr` never exceeds `wantedIdr`.
+ */
+export const posGatewayRefundFollowupViewSchema = z.strictObject({
+  posRefundId: uuidSchema,
+  orderId: ulidSchema,
+  outletId: outletIdSchema,
+  /** Null for `no_intent`. */
+  paymentIntentId: uuidSchema.nullable(),
+  /** The WS-05 refund the system filed for this part, when one exists. */
+  refundId: uuidSchema.nullable(),
+  reason: posGatewayRefundFollowupReasonSchema,
+  /** The gateway part of the POS refund on this intent. */
+  wantedIdr: positiveIdr,
+  /** Covered by a pending, approved or completed refund of this request. */
+  filedIdr: nonnegativeIdr,
+  owedIdr: positiveIdr,
+  refundedAt: isoDateTimeSchema,
+});
+export type PosGatewayRefundFollowupView = z.infer<
+  typeof posGatewayRefundFollowupViewSchema
+>;
+
+/**
  * Refund writes are idempotent by (tenant, idempotencyKey) (contracts.md
  * "Idempotent mutations"): a retry or double click returns the first result,
  * the same key with a different body fails IDEMPOTENCY_KEY_REUSED (409).
@@ -1167,6 +1209,13 @@ export const listHeldRefundFollowups = defineEndpoint({
   path: `${ADMIN}/refunds/follow-ups/held`,
   query: cursorPageQuerySchema.extend(outletFilter),
   response: cursorPageSchema(heldRefundFollowupViewSchema),
+});
+/** POS refund gateway parts nobody paid yet (legend-4itg8), newest first. */
+export const listPosGatewayRefundFollowups = defineEndpoint({
+  method: "GET",
+  path: `${ADMIN}/refunds/follow-ups/pos-gateway`,
+  query: cursorPageQuerySchema.extend(outletFilter),
+  response: cursorPageSchema(posGatewayRefundFollowupViewSchema),
 });
 /**
  * PRD "Refund": any refund above zero needs approval, so the new refund starts
