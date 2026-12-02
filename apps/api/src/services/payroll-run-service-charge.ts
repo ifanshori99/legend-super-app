@@ -29,6 +29,9 @@ import {
   serviceChargeAllocations,
   serviceChargePools,
 } from "../db/schema/payroll.ts";
+import { isModuleEnabled } from "@starter/shared/platform";
+import { accountMappings } from "../db/schema/accounting.ts";
+import { tenants } from "../db/schema/platform-org.ts";
 import { HttpError } from "../lib/http-error.ts";
 import { recordAudit } from "./core-audit.ts";
 import { hrisAuditEntry } from "./hris-access.ts";
@@ -109,6 +112,46 @@ const staleServiceCharge = () =>
     "PAYROLL_RUN_RESULT_STALE",
     "Pembagian service charge di payroll ini berubah setelah disimulasikan. Simulasikan ulang sebelum mengunci.",
   );
+
+/**
+ * Lock-time guard (legend-azvdt): the payroll journal credits or debits the
+ * entity's `service_charge` account, so a run that holds a pool cannot lock
+ * without that mapping. Checked before any write: otherwise the lock would
+ * commit and the journal would stay stuck on ACCOUNT_MAPPING_MISSING. Only
+ * when accounting is on for the tenant (the bridge ignores payroll otherwise).
+ */
+export async function assertServiceChargeAccountMapped(
+  tx: Tx,
+  context: ScopedTenantContext,
+  legalEntityId: string,
+  shares: readonly ServiceChargeShare[],
+): Promise<void> {
+  if (shares.length === 0) return;
+  const tenantId = context.tenant.tenantId;
+  const [tenant] = await tx
+    .select({ featureFlags: tenants.featureFlags })
+    .from(tenants)
+    .where(eq(tenants.id, tenantId))
+    .limit(1);
+  if (!isModuleEnabled(tenant?.featureFlags ?? null, "accounting")) return;
+  const [mapped] = await tx
+    .select({ accountId: accountMappings.accountId })
+    .from(accountMappings)
+    .where(
+      and(
+        eq(accountMappings.tenantId, tenantId),
+        eq(accountMappings.legalEntityId, legalEntityId),
+        eq(accountMappings.role, "service_charge"),
+      ),
+    )
+    .limit(1);
+  if (!mapped)
+    throw new HttpError(
+      409,
+      "PAYROLL_SERVICE_CHARGE_ACCOUNT_UNMAPPED",
+      "Payroll ini memuat service charge, tetapi badan usaha ini belum punya pemetaan akun service charge untuk jurnal payroll. Atur pemetaan akunnya di Akuntansi, lalu kunci payroll lagi.",
+    );
+}
 
 /**
  * Lock-time proof: every service charge line of the stored slips is backed by

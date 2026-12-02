@@ -121,6 +121,7 @@ import {
 } from "./payroll-run-rapel-lock.ts";
 import { assertNoOverlappingRegularPayslips } from "./payroll-run-overlap.ts";
 import {
+  assertServiceChargeAccountMapped,
   assertServiceChargeLinesMatchPools,
   loadRunServiceChargeShares,
 } from "./payroll-run-service-charge.ts";
@@ -486,12 +487,24 @@ export async function lockPayrollRunInTransaction(
     throw resultStale();
   // legend-uqa8l: the slips carry exactly the shares of the pools this run
   // holds now (the run row lock keeps a pool from moving meanwhile).
+  const serviceChargeShares = await loadRunServiceChargeShares(
+    tx,
+    context,
+    runId,
+  );
   assertServiceChargeLinesMatchPools(
-    await loadRunServiceChargeShares(tx, context, runId),
+    serviceChargeShares,
     plan.map((entry) => ({
       employeeId: entry.employeeId,
       lines: entry.calculation.lines,
     })),
+  );
+  // legend-azvdt: the payroll journal needs the service_charge account.
+  await assertServiceChargeAccountMapped(
+    tx,
+    context,
+    month.legalEntityId,
+    serviceChargeShares,
   );
 
   // Nobody is paid twice for the same days: under the month and entity locks,

@@ -268,7 +268,7 @@ async function decideReversal(runId: string) {
   );
 }
 
-type Failure = { status?: number; code?: string };
+type Failure = { status?: number; code?: string; message?: string };
 const failureOf = (promise: Promise<unknown>) =>
   promise.then(
     () => null,
@@ -458,6 +458,14 @@ afterAll(async () => {
     await conn.query("DELETE FROM employees WHERE id = ANY($1)", [
       createdEmployees,
     ]);
+    await conn.query(
+      "DELETE FROM account_mappings WHERE tenant_id = $1 AND legal_entity_id = ANY($2)",
+      [tenant.id, createdEntities],
+    );
+    await conn.query(
+      "DELETE FROM chart_of_accounts WHERE tenant_id = $1 AND legal_entity_id = ANY($2)",
+      [tenant.id, createdEntities],
+    );
     await conn.query("DELETE FROM outlets WHERE id = ANY($1)", [
       createdOutlets,
     ]);
@@ -618,9 +626,27 @@ async function release(poolId: string) {
   );
 }
 
+/** The entity's service_charge posting role, mapped to a liability account. */
+async function mapServiceChargeAccount(world: World) {
+  await asTenant(async (conn) => {
+    const { rows } = await conn.query<{ id: string }>(
+      `INSERT INTO chart_of_accounts (tenant_id, legal_entity_id, code, name, type, report_group)
+       VALUES ($1, $2, '2-9900', 'Service charge uji', 'liability', 'current_liability')
+       RETURNING id`,
+      [tenant.id, world.entityId],
+    );
+    await conn.query(
+      `INSERT INTO account_mappings (tenant_id, legal_entity_id, role, account_id)
+       VALUES ($1, $2, 'service_charge', $3)`,
+      [tenant.id, world.entityId, rows[0]!.id],
+    );
+  });
+}
+
 /** A locked run that carries one pool of POOL_IDR for one employee. */
 async function lockedRunWithPool() {
   const world = await makeWorld();
+  await mapServiceChargeAccount(world);
   const emp = await makeEmployee(world);
   const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
   const runId = await draftRun(world);
@@ -804,6 +830,30 @@ describe("service charge pool held by a payroll run", () => {
     expect(await runStatus(runId)).toBe("approved");
   });
 
+  it("[lock-needs-mapping] an entity without a service_charge account mapping cannot lock a run that holds a pool; mapping it lets the lock through", async () => {
+    const world = await makeWorld();
+    const emp = await makeEmployee(world);
+    const poolId = await approvedPool(world, [{ emp, amount: POOL_IDR }]);
+    const runId = await draftRun(world);
+    await distribute(poolId, runId);
+    await simulateRun(runId);
+    await asTenant((conn) => approveSimulatedRun(conn, runId));
+
+    const error = await failureOf(lockRun(runId));
+
+    expect(error?.status).toBe(409);
+    expect(error?.code).toBe("PAYROLL_SERVICE_CHARGE_ACCOUNT_UNMAPPED");
+    // Nothing was locked: the run is still approved and the pool still on it.
+    expect(await runStatus(runId)).toBe("approved");
+    const pool = await poolRow(poolId);
+    expect(pool.status).toBe("distributed");
+    expect(pool.payroll_run_id).toBe(runId);
+
+    await mapServiceChargeAccount(world);
+    await lockRun(runId);
+    expect(await runStatus(runId)).toBe("locked");
+  });
+
   it.each([[false], [true]])(
     "[manual-line] an employee service_charge component refuses the simulation (with a pool: %s)",
     async (withPool) => {
@@ -820,7 +870,10 @@ describe("service charge pool held by a payroll run", () => {
         const refused = await failureOf(simulateRun(runId));
 
         expect(refused?.status).toBe(422);
-        expect(refused?.code).toBe("PAYROLL_RUN_SIMULATE_UNSUPPORTED");
+        expect(refused?.code).toBe("PAYROLL_SERVICE_CHARGE_MANUAL_COMPONENT");
+        // HR learns which component and which employee to fix.
+        expect(refused?.message).toContain("Service charge uji");
+        expect(refused?.message).toContain("SC Emp");
         expect(await runStatus(runId)).toBe("draft");
       } finally {
         await dropComponent(manual);
