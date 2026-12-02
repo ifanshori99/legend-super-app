@@ -505,6 +505,12 @@ export type OpenApprovalRequestInput = {
    * Q27 supplier payments; held cash and top-ups, SO 1036 findings 2, 5, 6).
    */
   readonly alwaysRequire?: boolean;
+  /**
+   * Roles added to every step of THIS request only, on top of the matrix
+   * (the policy rows stay as they are). The matrix must still yield a chain:
+   * with no policy for the action the request fails closed as before.
+   */
+  readonly extraApproverRoleIds?: readonly string[];
 };
 
 export type OpenApprovalResult =
@@ -628,7 +634,12 @@ export async function openApprovalRequest(
   if (!requirement.required) return { required: false };
   const steps: ApprovalStepSnapshot[] = requirement.steps.map((step) => ({
     level: step.level,
-    approverRoleIds: [...step.approverRoleIds],
+    approverRoleIds: [
+      ...new Set([
+        ...step.approverRoleIds,
+        ...(input.extraApproverRoleIds ?? []),
+      ]),
+    ] as RoleId[],
   }));
   const requiredLevels = steps.length;
   if (requiredLevels < 1 || requiredLevels > APPROVAL_MAX_LEVELS)

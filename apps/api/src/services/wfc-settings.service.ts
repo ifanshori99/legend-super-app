@@ -73,6 +73,7 @@ import {
   facilityProducts,
 } from "../db/schema/facility.ts";
 import { floorZones } from "../db/schema/floor.ts";
+import { roles } from "../db/schema/platform-access.ts";
 import { approvalRequests } from "../db/schema/platform-approval.ts";
 import { serviceChargeRules } from "../db/schema/tax.ts";
 import { wfcBusinessSettings } from "../db/schema/wfc-settings.ts";
@@ -153,6 +154,24 @@ async function crossSidesOf(
       }),
     ),
   );
+}
+
+/** The tenant's Owner and General Manager template roles. */
+async function crossRoleIds(
+  tx: Tx,
+  context: ScopedTenantContext,
+): Promise<string[]> {
+  const rows = await tx
+    .select({ id: roles.id })
+    .from(roles)
+    .where(
+      and(
+        eq(roles.tenantId, context.tenant.tenantId),
+        eq(roles.isTemplate, true),
+        inArray(roles.templateKey, [...CROSS_SIDES]),
+      ),
+    );
+  return rows.map((row) => row.id);
 }
 
 /**
@@ -669,6 +688,9 @@ export async function proposeWfcSettings(
       requestReason: reason,
       payload,
       alwaysRequire: true,
+      // The crossed rule needs both: whoever the matrix names, an Owner and
+      // a General Manager can decide a WFC proposal (the matrix is untouched).
+      extraApproverRoleIds: await crossRoleIds(tx, context),
       now,
     });
     // Fail closed: a version is never written without a second person.

@@ -750,7 +750,9 @@ describe("S15: GM and Owner approve each other (review K W2 no. 6)", () => {
       s.proposerRole,
       s.policyRole,
     ]);
-    const ownerApprover = await person(s, s.ownerTemplate, [s.approverRole]);
+    // The matrix names only the custom approver role; the Owner is added to
+    // the request's step, so the template role alone may decide.
+    const ownerApprover = await person(s, null, [s.ownerTemplate]);
     const { proposal, applied } = await run(s, gmProposer, ownerApprover);
     expect(applied?.id).toBe(proposal.settingsId);
     const [row] = (
@@ -801,5 +803,32 @@ describe("S15: GM and Owner approve each other (review K W2 no. 6)", () => {
       ),
     ).toMatchObject({ status: 409, code: "WFC_SETTINGS_NOT_APPROVED" });
     expect(await versionCount(s)).toBe(0);
+  });
+
+  it("the Owner and GM join the request's step only; the matrix rows stay", async () => {
+    const s = await setup();
+    const count = async () =>
+      (
+        await owner.query(
+          "SELECT count(*)::int AS n, array_agg(approver_role_id) AS roles FROM approval_policies WHERE tenant_id = $1",
+          [s.world.tenantId],
+        )
+      ).rows[0];
+    const before = await count();
+    const proposal = await proposeWfcSettings(
+      s.world.context,
+      s.proposer,
+      numbers(s),
+    );
+    expect(await count()).toEqual(before);
+    const [head] = (
+      await owner.query<{ required_steps: { approverRoleIds: string[] }[] }>(
+        "SELECT required_steps FROM approval_requests WHERE id = $1",
+        [proposal.chainId],
+      )
+    ).rows;
+    expect(head.required_steps[0].approverRoleIds.sort()).toEqual(
+      [s.approverRole, s.ownerTemplate, s.gmTemplate].sort(),
+    );
   });
 });
