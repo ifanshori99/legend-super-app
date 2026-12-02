@@ -858,7 +858,7 @@ const relay = createRelayRuntime({
     if (sweepsCloudOwnedData) {
       try {
         await sweepWfcHolds(context, new Date());
-        await sweepWfcMembershipHolds(context, new Date());
+        await sweepWfcMembershipHolds(context);
       } catch {
         console.error("WFC hold sweep failed");
       }

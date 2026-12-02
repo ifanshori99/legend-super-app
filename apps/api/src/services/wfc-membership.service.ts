@@ -80,6 +80,7 @@ import {
   pgErrorCode,
   type Tx,
 } from "./facility-shared.ts";
+import { readDbClock } from "./access.service.ts";
 import { resolveOperatingHoursOn } from "./facility-hours-versions.service.ts";
 import {
   cancelPaymentLinkInTx,
@@ -212,6 +213,14 @@ function addDays(date: string, days: number): string {
 const livePass = () =>
   inArray(wfcMemberships.status, [...WFC_LIVE_MEMBERSHIP_STATUSES]);
 
+/**
+ * The clock of these changes: the database's, unless a test injects an
+ * instant (as W5's). Read after the locks a change takes, so a caller that
+ * waited on one acts at the later instant (W4 review P3).
+ */
+const clockOf = async (tx: Tx, at: Date | undefined): Promise<Date> =>
+  at ?? (await readDbClock(tx));
+
 // ---- Reads ------------------------------------------------------------------
 
 async function visitsUsed(
@@ -310,11 +319,15 @@ async function loadOwnPass(
 export async function getWfcMembership(
   scope: MemberScope,
   passId: string,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<WfcMembership> {
-  const { row, used } = await withMemberScope(db, scope, async (tx) => {
+  const { row, used, now } = await withMemberScope(db, scope, async (tx) => {
     const found = await loadOwnPass(tx, scope, passId);
-    return { row: found, used: await visitsUsed(tx, scope.context, found.id) };
+    return {
+      row: found,
+      used: await visitsUsed(tx, scope.context, found.id),
+      now: await clockOf(tx, at),
+    };
   });
   return toMembership(row, used, await latestPassCode(scope.context, row, now));
 }
@@ -322,9 +335,9 @@ export async function getWfcMembership(
 /** The member's passes, newest period first (at most 24). */
 export async function listMyWfcMemberships(
   scope: MemberScope,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<WfcMembership[]> {
-  const rows = await withMemberScope(db, scope, async (tx) => {
+  const { rows, now } = await withMemberScope(db, scope, async (tx) => {
     const passes = await tx
       .select()
       .from(wfcMemberships)
@@ -336,12 +349,15 @@ export async function listMyWfcMemberships(
       )
       .orderBy(desc(wfcMemberships.startsOn), desc(wfcMemberships.createdAt))
       .limit(24);
-    return Promise.all(
-      passes.map(async (pass) => ({
-        pass,
-        used: await visitsUsed(tx, scope.context, pass.id),
-      })),
-    );
+    return {
+      rows: await Promise.all(
+        passes.map(async (pass) => ({
+          pass,
+          used: await visitsUsed(tx, scope.context, pass.id),
+        })),
+      ),
+      now: await clockOf(tx, at),
+    };
   });
   return Promise.all(
     rows.map(async ({ pass, used }) =>
@@ -511,14 +527,15 @@ async function assertOffPeakKnown(
 async function insertPassHold(
   scope: MemberScope,
   input: z.output<typeof buyWfcMembershipSchema>,
-  now: Date,
-): Promise<PassRow> {
+  at: Date | undefined,
+): Promise<{ pass: PassRow; now: Date }> {
   const context = scope.context;
   const profileId = memberProfileId(scope);
   return withMemberScope(db, scope, async (tx) => {
     const preview = await loadMonthlyProduct(tx, context, input.productId);
     const outletId = preview.outletId;
     await lockOutletSeats(tx, context, outletId);
+    const now = await clockOf(tx, at);
     await assertWfcSalesOpen(tx, context, outletId, now);
     const product = await loadMonthlyProduct(tx, context, input.productId);
     const [open] = await tx
@@ -533,7 +550,7 @@ async function insertPassHold(
       )
       .limit(1);
     if (open) {
-      if (open.productId === product.id) return open;
+      if (open.productId === product.id) return { pass: open, now };
       throw holdOpen();
     }
     const today = await wfcBusinessDate(tx, context, outletId, now);
@@ -615,7 +632,7 @@ async function insertPassHold(
           renewal: latest !== undefined,
         },
       });
-      return pass;
+      return { pass, now };
     } catch (error) {
       const code = pgErrorCode(error);
       if (code === PG_EXCLUSION_VIOLATION) throw periodTaken();
@@ -750,7 +767,7 @@ async function attachPassLink(
 export async function buyWfcMembership(
   scope: MemberScope,
   input: BuyWfcMembershipInput,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<WfcMembership> {
   assertCloud();
   const parsed = parseInput(buyWfcMembershipSchema, input);
@@ -760,7 +777,7 @@ export async function buyWfcMembership(
     loadMonthlyProduct(tx, context, parsed.productId),
   );
   await assertQrisReady(context, product.outletId, product.priceIdr);
-  const held = await insertPassHold(scope, parsed, now);
+  const { pass: held, now } = await insertPassHold(scope, parsed, at);
   const pass =
     held.paymentLinkId === null
       ? await attachPassLink(context, held, now)
@@ -772,12 +789,13 @@ export async function buyWfcMembership(
 export async function refreshWfcMembershipPayment(
   scope: MemberScope,
   passId: string,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<WfcMembership> {
   assertCloud();
-  const row = await withMemberScope(db, scope, (tx) =>
-    loadOwnPass(tx, scope, passId),
-  );
+  const { row, now } = await withMemberScope(db, scope, async (tx) => ({
+    row: await loadOwnPass(tx, scope, passId),
+    now: await clockOf(tx, at),
+  }));
   if (
     row.status !== "pending_payment" ||
     row.holdExpiresAt === null ||
@@ -1041,7 +1059,7 @@ const paidPayload = (
 export async function handleWfcMembershipPaid(
   context: ScopedTenantContext,
   event: EventEnvelope,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<WfcPaymentOutcome> {
   if (event.name !== "payment.paid") return "ignored";
   if (event.tenantId !== context.tenant.tenantId) return "ignored";
@@ -1062,15 +1080,16 @@ export async function handleWfcMembershipPaid(
     return row ?? null;
   });
   if (!found) return "ignored";
-  return withTenant(db, context, async (tx) =>
-    settleWfcMembershipIntent(
+  return withTenant(db, context, async (tx) => {
+    const pass = await lockWfcMembership(tx, context, found.id);
+    return settleWfcMembershipIntent(
       tx,
       context,
-      await lockWfcMembership(tx, context, found.id),
+      pass,
       payload.intentId,
-      now,
-    ),
-  );
+      await clockOf(tx, at),
+    );
+  });
 }
 
 /** Paid code of the pass's link the sweep should settle, oldest first. */
@@ -1108,11 +1127,12 @@ async function unsettledPaidCode(
  */
 export async function sweepWfcMembershipHolds(
   context: ScopedTenantContext,
-  now: Date = new Date(),
+  at?: Date,
   limit = SWEEP_BATCH,
 ): Promise<WfcSweepResult> {
   const result: WfcSweepResult = { released: 0, settled: 0, skipped: 0 };
   if (wfcEdgeProcess()) return result;
+  const now = at ?? (await withTenant(db, context, (tx) => readDbClock(tx)));
   const graceEnd = new Date(now.getTime() - WFC_SETTLE_GRACE_MS);
   const { lapsed, unrefunded } = await withTenant(db, context, async (tx) => {
     const lapsedRows = await tx
@@ -1232,7 +1252,7 @@ export async function bookWfcVisit(
   scope: MemberScope,
   passId: string,
   input: BookWfcVisitInput,
-  now: Date = new Date(),
+  at?: Date,
 ): Promise<WfcClaim> {
   assertCloud();
   const parsed = parseInput(bookWfcVisitSchema, input);
@@ -1243,6 +1263,7 @@ export async function bookWfcVisit(
     const outletId = preview.outletId;
     // Order: outlet seats, then the pass (the claim guard locks it again).
     await lockOutletSeats(tx, context, outletId);
+    const now = await clockOf(tx, at);
     const todaySettings = await assertWfcSalesOpen(tx, context, outletId, now);
     const pass = await loadOwnPass(tx, scope, passId, true);
     if (pass.status !== "active" || pass.paidIdr !== pass.priceIdr)

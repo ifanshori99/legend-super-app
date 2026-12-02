@@ -19,6 +19,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import { env } from "../config/env.ts";
 import { memberTenantContext, type MemberScope } from "../db/member-scope.ts";
@@ -108,8 +109,15 @@ beforeAll(() => {
     throw new Error("Requires the disposable test database");
   setPaymentGateway(new FakeGateway());
 });
-beforeEach(() => {
+/** The database clock at the start of each test (W4 review P3): dates of the
+ * test come from it, as the service's do. */
+let dbNow = 0;
+beforeEach(async () => {
   flag.WFC_SALES_ENABLED = true;
+  const { rows } = await owner.query<{ now: Date }>(
+    "SELECT clock_timestamp() AS now",
+  );
+  dbNow = rows[0]!.now.getTime();
 });
 afterEach(() => {
   flag.WFC_SALES_ENABLED = was;
@@ -155,10 +163,10 @@ async function failure(promise: Promise<unknown>) {
   throw new Error("Expected the call to be rejected, but it succeeded");
 }
 
-/** Local WIB date `days` ahead, and an instant at `hh:mm` on a date. */
+/** Local WIB date `days` ahead of the DB clock, and an instant at `hh:mm` on a date. */
 function wibDate(days: number): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: WIB }).format(
-    new Date(Date.now() + days * 24 * 60 * MINUTE),
+    new Date(dbNow + days * 24 * 60 * MINUTE),
   );
 }
 const wibAt = (date: string, time: string) =>
@@ -254,7 +262,7 @@ async function seedSettings(world: World, proposer: string, approver: string) {
       required_levels: 1,
       required_steps: "[]",
       request_reason: "Uji",
-      deadline_at: new Date(Date.now() + 3_600_000),
+      deadline_at: new Date(dbNow + 3_600_000),
       status: "approved",
       decided_by: approver,
       decided_at: new Date(),
@@ -972,7 +980,7 @@ describe("a visit cancelled or used", () => {
     // The app clock says two days ahead: only the guard knows it started.
     expect(
       await failure(
-        cancelMyWfcClaim(scope, visit.id, new Date(Date.now() - 48 * HOUR)),
+        cancelMyWfcClaim(scope, visit.id, new Date(dbNow - 48 * HOUR)),
       ),
     ).toEqual({ status: 409, code: "WFC_CLAIM_STARTED" });
     expect(await visitsOf(s.world, pass.id)).toMatchObject([
@@ -1019,6 +1027,51 @@ describe("a visit cancelled or used", () => {
       ["no_show", "0"],
       ["checked_in", "0"],
     ]);
+  });
+});
+
+// ---- the database clock (W4 review P3, as W5's clockOf) ----------------------
+
+/** Runs `work` with the app clock (Date only) moved `hours` away from the DB's. */
+async function withAppClockOff<T>(hours: number, work: () => Promise<T>) {
+  const real = Date.now();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(real + hours * 60 * MINUTE));
+  try {
+    return await work();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe("the database clock", () => {
+  it("a pass is held and dated by the database clock, not the app's", async () => {
+    const s = await shop();
+    const who = await member(s.world);
+    const pass = await withAppClockOff(-30, () =>
+      buyWfcMembership(who, { productId: s.monthly }),
+    );
+    expect(pass.startsOn).toBe(wibDate(0));
+    const [row] = await q<{ minutes: string }>(
+      s.world,
+      `SELECT round(extract(epoch FROM hold_expires_at - clock_timestamp()) / 60)::text
+                AS minutes
+         FROM wfc_memberships WHERE id = $1`,
+      [pass.id],
+    );
+    expect(Number(row!.minutes)).toBeGreaterThanOrEqual(44);
+    expect(Number(row!.minutes)).toBeLessThanOrEqual(45);
+  });
+
+  it("a visit is judged by the database clock, not the app's", async () => {
+    const s = await shop();
+    const { pass, scope } = await activePass(s);
+    // The app clock is two days ahead: tomorrow would look past to it.
+    const startsAt = tomorrowAt("14:00");
+    const visit = await withAppClockOff(48, () =>
+      bookWfcVisit(scope, pass.id, { startsAt }),
+    );
+    expect(visit.status).toBe("confirmed");
   });
 });
 
