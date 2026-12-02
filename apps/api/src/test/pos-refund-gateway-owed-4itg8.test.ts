@@ -32,6 +32,7 @@ import {
   dropIsolatedTenant,
   owner,
   seededOutletA,
+  seededOutletB,
   seededTenantId,
   staffWithRole,
   staffOfIsolatedTenant,
