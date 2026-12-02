@@ -1293,6 +1293,62 @@ describe("TEN-09 failure and repeat imports", () => {
     }
   });
 
+  it("1270 W4 a monthly WFC product exports with its visits and imports at seat fee + credit x visits", async () => {
+    const wfc = {
+      kind: "monthly",
+      access: "off_peak",
+      seatFeeIdr: 500_000,
+      creditIdr: 10_000,
+      durationMinutes: 120,
+      visits: 8,
+    };
+    const bundleWith = (patch: Record<string, unknown>) => {
+      const bundle = JSON.parse(JSON.stringify(sourceBundle));
+      for (const item of bundle.sections.facilities.items)
+        if (item.kind === "facility") item.type = "coworking";
+        else if (item.kind === "product")
+          Object.assign(
+            item,
+            { priceIdr: 580_000, sessions: 8, isActive: true, wfc },
+            patch,
+          );
+      return bundle;
+    };
+    const target = await newTarget(admin);
+    await importOk(admin, target.tenantId, { bundle: bundleWith({}) });
+    const { rows } = await asTenant(target.tenantId, (client) =>
+      client.query(
+        `SELECT wfc_kind, sessions, price_idr::int, is_active
+           FROM facility_products WHERE tenant_id = $1`,
+        [target.tenantId],
+      ),
+    );
+    expect(rows).toEqual([
+      {
+        wfc_kind: "monthly",
+        sessions: 8,
+        price_idr: 580_000,
+        is_active: false,
+      },
+    ]);
+    const exported = await exportBundle(admin, target.tenantId);
+    expect(
+      exported.sections.facilities.items.find(
+        (item: { kind: string }) => item.kind === "product",
+      ),
+    ).toMatchObject({ wfc, sessions: 8, isActive: false });
+
+    for (const bad of [
+      bundleWith({ priceIdr: 579_999 }),
+      bundleWith({ sessions: 7 }),
+      bundleWith({ priceIdr: 510_000, sessions: 1 }),
+    ]) {
+      const other = await newTarget(admin);
+      const response = await postImport(admin, other.tenantId, { bundle: bad });
+      expect(response.status, JSON.stringify(response.body)).toBe(422);
+    }
+  });
+
   it("TEN-09 non-empty loyalty or payroll settings fail the import as not supported yet", async () => {
     const target = await newTarget(admin);
     const before = await snapshot(target.tenantId);
