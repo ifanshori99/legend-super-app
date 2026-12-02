@@ -25,6 +25,7 @@ import {
   CoreError,
   idr,
   outletIdSchema,
+  ulidToUuid,
   type ScopedTenantContext,
 } from "@starter/shared/core";
 import { eqId } from "../db/branded-ids.ts";
@@ -187,7 +188,7 @@ export async function wfcFnbCapOfOrder(
                 AND coalesce(m.station_type, s.type) IS NOT NULL
            ), 0)::text AS fnb_idr
       FROM orders o
-     WHERE o.tenant_id = ${tenantId}::uuid AND o.id = ${orderId}
+     WHERE o.tenant_id = ${tenantId}::uuid AND o.id = ${ulidToUuid(orderId)}::uuid
   `);
   const row = result.rows[0];
   if (!row) return 0;
@@ -195,7 +196,9 @@ export async function wfcFnbCapOfOrder(
   const discount = BigInt(String(row.discount_idr));
   const gross =
     row.prices_include_tax === true
-      ? subtotal - BigInt(String(row.service_charge_idr)) - BigInt(String(row.tax_idr))
+      ? subtotal -
+        BigInt(String(row.service_charge_idr)) -
+        BigInt(String(row.tax_idr))
       : subtotal;
   const fnb = BigInt(String(row.fnb_idr));
   const net = gross - discount;
@@ -272,7 +275,7 @@ export async function settleWfcCreditTender(
   const used = await tx.execute(sql`
     SELECT coalesce(sum(amount_idr), 0)::text AS used
       FROM pos_order_tenders
-     WHERE tenant_id = ${tenantId}::uuid AND order_id = ${input.orderId}
+     WHERE tenant_id = ${tenantId}::uuid AND order_id = ${ulidToUuid(input.orderId)}::uuid
        AND method = 'wfc_credit' AND status = 'captured'
   `);
   const room = cap - asNumber(used.rows[0]?.used);
@@ -411,9 +414,7 @@ export async function restoreOneWfcCredit(
     sourceId: input.tenderId,
   });
   // The slot is over: the credit that came back is gone at once.
-  const [clock] = (
-    await tx.execute(sql`SELECT clock_timestamp() AS now`)
-  ).rows;
+  const [clock] = (await tx.execute(sql`SELECT clock_timestamp() AS now`)).rows;
   if (new Date(String(clock?.now)) >= claim.endsAt) {
     const balance = await wfcCreditBalance(tx, tenantId, claim.id);
     if (balance > 0)

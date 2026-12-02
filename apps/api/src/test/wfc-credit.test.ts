@@ -1,0 +1,886 @@
+// Brief 1270 card W11 (decision 28 §1, CTO 2 Dec): WFC meal and drink credit.
+// Real POS orders through the public API, a real ledger and the guard trigger.
+// Only the checked-in claim is seeded directly (the claim rows of W2 to W5 are
+// proven in their own tests): it is written with replica role, as
+// `markTraining` does, with a slot around the database clock.
+//
+// Money rules proved here ("jangan sampai rugi"; the credit is never money):
+// - the tender covers at most the food and drink share of the order without
+//   tax, the remaining bill and the claim's balance; the rest is paid by
+//   another tender; non-food orders, other members, other outlets, a claim not
+//   checked in, a slot not running, a phone-typed member and a training order
+//   are refused with nothing written;
+// - two keys at once never spend the same credit twice; one key is one redeem;
+// - a void gives the credit back once, only on the claim's business day; a
+//   finished slot makes it expire at once; a later day restores nothing and
+//   leaves a Finance follow-up; never a payout;
+// - the ledger is append-only, the grant is once and as sold, the expiry takes
+//   all of the balance and only from the slot's end;
+// - order.paid carries the credit as its own bucket, and the credit earns no
+//   points.
+import { randomUUID } from "node:crypto";
+import type { Express } from "express";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  idr,
+  outletIdSchema,
+  tenantIdSchema,
+  ulidToUuid,
+  userIdSchema,
+} from "@starter/shared/core";
+import {
+  establishScopedTenantContext,
+  establishTenantContext,
+} from "@starter/shared/core/server";
+import { defaultPostingRules } from "@starter/shared/accounting";
+import { orderPaidPayloadSchema, type PosReceipt } from "@starter/shared/pos";
+import { eq } from "drizzle-orm";
+import { createApp } from "../app.ts";
+import { db } from "../db/index.ts";
+import { wfcSeatReservations } from "../db/schema/wfc-seat.ts";
+import { withTenant } from "../db/tenant.ts";
+import { setDeviceOutletResolver } from "../services/device-pin.service.ts";
+import {
+  setPosReceiptPort,
+  type PosReceiptPort,
+} from "../services/pos-order-ports.ts";
+import { openPosShift } from "../services/pos-shift.service.ts";
+import {
+  expireDueWfcCredits,
+  grantWfcCredit,
+  restoreOneWfcCredit,
+  wfcCreditBalance,
+} from "../services/wfc-credit.service.ts";
+import { wfcBusinessDate } from "../services/wfc-settings.ts";
+import { registerTestDevice } from "./device-seed.ts";
+import { agent, originHeader, signUp, verifySessionMfa } from "./helpers.ts";
+import {
+  createIsolatedTenant,
+  owner,
+  seededTenantId,
+  type IsolatedTenant,
+} from "./floor-test-helpers.ts";
+import {
+  asTenant,
+  markTraining,
+  owner as memberOwner,
+  seedMember,
+  type Profile,
+} from "./member-loyalty-helpers.ts";
+
+const KOPI_IDR = 25_000;
+const MERCH_IDR = 40_000;
+const DEVICE_ID = randomUUID();
+const CASHIER_PERMISSIONS = [
+  "order.view",
+  "pos.sale.create",
+  "pos.payment.accept",
+  "pos.discount.apply",
+  "pos.refund.request",
+  "shift.cash.operate",
+];
+const SECOND = 1000;
+
+function memoryReceiptPort(): PosReceiptPort {
+  const byOrder = new Map<string, PosReceipt>();
+  let next = 0;
+  return {
+    async issueForSale(_tx, context, input) {
+      const existing = byOrder.get(input.orderId);
+      if (existing) return existing;
+      next += 1;
+      const receipt = {
+        id: randomUUID(),
+        tenantId: context.tenant.tenantId,
+        outletId: input.outletId,
+        orderId: input.orderId,
+        deviceId: input.deviceId ?? DEVICE_ID,
+        number: `WFC-${String(next).padStart(6, "0")}`,
+        sequenceNumber: next,
+        status: "issued",
+        issuedAt: input.at.toISOString(),
+        voidedAt: null,
+        voidReason: null,
+        voidedBy: null,
+        reprintCount: 0,
+      } as unknown as PosReceipt;
+      byOrder.set(input.orderId, receipt);
+      return receipt;
+    },
+    async findForOrder(_tx, _context, orderId) {
+      return byOrder.get(orderId) ?? null;
+    },
+    async voidForOrder() {
+      return null;
+    },
+  };
+}
+
+let app: Express;
+type World = {
+  tenant: IsolatedTenant;
+  headers: { Host: string };
+  kopi: string;
+  merch: string;
+  cashierId: string;
+  client: ReturnType<typeof agent>;
+};
+let world: World;
+
+const scopedContext = () =>
+  establishScopedTenantContext(
+    establishTenantContext({
+      tenantId: tenantIdSchema.parse(world.tenant.tenantId),
+      brandId: null,
+      source: "session",
+    }),
+    { kind: "tenant" },
+  );
+
+async function seedWorld(): Promise<World> {
+  const tenant = await createIsolatedTenant(`wc-${randomUUID().slice(0, 6)}`);
+  await owner.query("UPDATE tenants SET feature_flags = $2 WHERE id = $1", [
+    tenant.tenantId,
+    JSON.stringify({
+      modules: ["qr_order", "loyalty"],
+      integrationProviders: [],
+    }),
+  ]);
+  const template = await owner.query<{ permissions: string[] }>(
+    "SELECT permissions FROM roles WHERE tenant_id = $1 AND template_key = 'cashier'",
+    [seededTenantId],
+  );
+  const permissions = [
+    ...new Set([
+      ...CASHIER_PERMISSIONS,
+      ...(template.rows[0]?.permissions ?? []),
+    ]),
+  ];
+  const roleId = randomUUID();
+  await owner.query(
+    `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, mfa_required, allowed_scope_types)
+     VALUES ($1, $2, 'Kasir Kredit WFC', false, NULL, $3, false, '["tenant","outlet"]')`,
+    [roleId, tenant.tenantId, JSON.stringify(permissions)],
+  );
+  const client = agent(app);
+  const email = await signUp(client, "Kasir Kredit WFC");
+  const session = await client.get("/api/auth/get-session");
+  const userId = session.body.user.id as string;
+  await owner.query(
+    `INSERT INTO role_assignments
+       (tenant_id, user_id, role_id, scope_type, scope_id, valid_from, assigned_by)
+     VALUES ($1, $2, $3, 'tenant', NULL, now() - interval '1 minute', $2)`,
+    [tenant.tenantId, userId, roleId],
+  );
+  await verifySessionMfa(email);
+  setPosReceiptPort(memoryReceiptPort());
+  setDeviceOutletResolver(async ({ tenantId, deviceId }) =>
+    tenantId === tenant.tenantId && deviceId === DEVICE_ID
+      ? tenant.outletId
+      : null,
+  );
+  await registerTestDevice(owner, {
+    tenantId: tenant.tenantId,
+    outletId: tenant.outletId,
+    deviceId: DEVICE_ID,
+  });
+  await openPosShift(
+    establishScopedTenantContext(
+      establishTenantContext({
+        tenantId: tenantIdSchema.parse(tenant.tenantId),
+        brandId: null,
+        source: "session",
+      }),
+      { kind: "tenant" },
+    ),
+    { userId: userIdSchema.parse(userId), deviceId: DEVICE_ID },
+    outletIdSchema.parse(tenant.outletId),
+    { openingFloatIdr: idr(100_000), idempotencyKey: randomUUID() },
+  );
+  const category = randomUUID();
+  const kopi = randomUUID();
+  const merch = randomUUID();
+  await asTenant(tenant.tenantId, async (pg) => {
+    await pg.query(
+      `INSERT INTO menu_categories (id, tenant_id, brand_id, name, sort_order)
+       VALUES ($1, $2, $3, 'Kredit WFC Uji', 0)`,
+      [category, tenant.tenantId, tenant.brandId],
+    );
+    // Food and drink carries a station type; the merchandise has none.
+    await pg.query(
+      `INSERT INTO menu_items (id, tenant_id, brand_id, category_id, name, is_active, media_id, station_type)
+       VALUES ($1, $2, $3, $4, 'Kopi Susu', true, $5, 'coffee_bar')`,
+      [kopi, tenant.tenantId, tenant.brandId, category, randomUUID()],
+    );
+    await pg.query(
+      `INSERT INTO menu_items (id, tenant_id, brand_id, category_id, name, is_active, media_id)
+       VALUES ($1, $2, $3, $4, 'Tote Bag', true, $5)`,
+      [merch, tenant.tenantId, tenant.brandId, category, randomUUID()],
+    );
+    const priceList = randomUUID();
+    await pg.query(
+      `INSERT INTO price_lists (id, tenant_id, outlet_id, channel, effective_from)
+       VALUES ($1, $2, $3, 'takeaway', '2026-01-01')`,
+      [priceList, tenant.tenantId, tenant.outletId],
+    );
+    for (const [item, price] of [
+      [kopi, KOPI_IDR],
+      [merch, MERCH_IDR],
+    ] as const)
+      await pg.query(
+        `INSERT INTO price_list_items (id, tenant_id, price_list_id, item_id, price_idr)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [randomUUID(), tenant.tenantId, priceList, item, price],
+      );
+    await pg.query(
+      `INSERT INTO tax_settings
+         (id, tenant_id, outlet_id, calculation_order, prices_include_tax, service_rounding_mode,
+          tax_rounding_mode, inclusive_base_rounding_mode, bill_rounding, package_allocation,
+          version, effective_from, status, published_at, published_by)
+       VALUES ($1, $2, NULL, 'discount_service_tax', false, 'half_up', 'half_up', 'half_up', NULL,
+               'fixed_bp', 1, '2026-01-01', 'published', now(), $3)`,
+      [randomUUID(), tenant.tenantId, userId],
+    );
+    await pg.query(
+      `INSERT INTO tax_rules
+         (id, tenant_id, outlet_id, code, name, tax_type, rate_bp, region_code, channels, applies_to,
+          price_includes_tax, include_service_in_base, is_active, version, effective_from, status,
+          published_at, published_by)
+       VALUES ($1, $2, NULL, 'PBJT-WC', 'PBJT 10%', 'pbjt', 1000, NULL, '[]',
+               '{"itemClasses":["food_beverage"],"categoryIds":[],"itemIds":[]}',
+               false, true, true, 1, '2026-01-01', 'published', now(), $3)`,
+      [randomUUID(), tenant.tenantId, userId],
+    );
+  });
+  return {
+    tenant,
+    headers: { Host: tenant.hostname },
+    kopi,
+    merch,
+    cashierId: userId,
+    client,
+  };
+}
+
+beforeAll(async () => {
+  app = createApp();
+  world = await seedWorld();
+}, 120_000);
+
+afterAll(async () => {
+  setPosReceiptPort(null);
+  setDeviceOutletResolver(null);
+  delete process.env.EDGE_MODE;
+  await memberOwner.end();
+  await owner.end();
+});
+
+// ---- seeding ----------------------------------------------------------------
+
+const today = () =>
+  withTenant(db, scopedContext(), (tx) =>
+    wfcBusinessDate(tx, scopedContext(), world.tenant.outletId, new Date()),
+  );
+
+type ClaimOptions = {
+  creditIdr?: number;
+  status?: "checked_in" | "confirmed";
+  /** Slot start and end, in seconds from the database clock. */
+  startSec?: number;
+  endSec?: number;
+  businessDate?: string;
+  outletId?: string;
+  grant?: boolean;
+};
+
+/**
+ * A claim of `member`: a day-pass-like row with a slot around the database
+ * clock, written with replica role (its own guards are proved in the W2 to W5
+ * tests), and, unless told not to, granted through the real service.
+ */
+async function seedClaim(member: Profile, options: ClaimOptions = {}) {
+  const id = randomUUID();
+  const credit = options.creditIdr ?? 20_000;
+  const outletId = options.outletId ?? world.tenant.outletId;
+  const date = options.businessDate ?? (await today());
+  await asTenant(world.tenant.tenantId, async (pg) => {
+    await pg.query("SET LOCAL session_replication_role = replica");
+    await pg.query(
+      `INSERT INTO wfc_seat_reservations
+         (id, tenant_id, outlet_id, seat_id, product_id, customer_profile_id, kind, access,
+          business_date, slot, status, seat_fee_idr, credit_idr, price_idr, settings_version_id,
+          floor_per_hour_idr, paid_idr, refunded_idr, payment_link_id, payment_link_expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'seat_reservation', 'all_day', $7,
+               tstzrange(clock_timestamp() + ($8 || ' seconds')::interval,
+                         clock_timestamp() + ($9 || ' seconds')::interval, '[)'),
+               $10, 100000, $11, $12, $13, 10000, $12, 0, $14, clock_timestamp() + interval '1 day')`,
+      [
+        id,
+        world.tenant.tenantId,
+        outletId,
+        randomUUID(),
+        randomUUID(),
+        member.id,
+        date,
+        String(options.startSec ?? -1800),
+        String(options.endSec ?? 1800),
+        options.status ?? "checked_in",
+        credit,
+        100_000 + credit,
+        randomUUID(),
+        randomUUID(),
+      ],
+    );
+  });
+  if (
+    options.grant !== false &&
+    (options.status ?? "checked_in") === "checked_in"
+  )
+    await grant(id);
+  return id;
+}
+
+/** The real service, in the check-in transaction's shape. */
+async function grant(claimId: string) {
+  await withTenant(db, scopedContext(), async (tx) => {
+    const [claim] = await tx
+      .select()
+      .from(wfcSeatReservations)
+      .where(eq(wfcSeatReservations.id, claimId));
+    await grantWfcCredit(tx, claim!);
+  });
+}
+
+const balance = (claimId: string) =>
+  withTenant(db, scopedContext(), (tx) =>
+    wfcCreditBalance(tx, world.tenant.tenantId, claimId),
+  );
+
+const entries = async (claimId: string) =>
+  (
+    await asTenant(world.tenant.tenantId, (pg) =>
+      pg.query<{ type: string; amount_idr: string; source_id: string | null }>(
+        `SELECT type, amount_idr::text, source_id::text FROM wfc_credit_entries
+          WHERE reservation_id = $1 ORDER BY created_at, id`,
+        [claimId],
+      ),
+    )
+  ).rows;
+
+type AttachedVia = "member_qr" | "phone_lookup" | "pwa_session";
+type CreatedOrder = { id: string; outletId: string; status: string };
+
+/** A real submitted POS order through the API; `items` are [menu item, quantity]. */
+async function newOrder(
+  member: Profile | null,
+  items: Array<[string, number]>,
+  via: AttachedVia = "member_qr",
+): Promise<CreatedOrder> {
+  const outletId = world.tenant.outletId;
+  const created = await world.client
+    .post(`/api/outlets/${encodeURIComponent(outletId)}/pos/orders`)
+    .set(world.headers)
+    .set(originHeader)
+    .send({
+      idempotencyKey: randomUUID(),
+      channel: "pos",
+      serviceType: "takeaway",
+      items: items.map(([menuItemId, quantity]) => ({
+        menuItemId,
+        quantity,
+        modifierIds: [],
+      })),
+    });
+  expect(created.status, JSON.stringify(created.body)).toBe(201);
+  const id = created.body.data.id as string;
+  if (member)
+    await asTenant(world.tenant.tenantId, (pg) =>
+      pg.query(
+        `UPDATE orders
+            SET customer_profile_id = $3, customer_attached_via = $4::varchar,
+                customer_attached_at = now()
+          WHERE tenant_id = $1 AND id = $2`,
+        [world.tenant.tenantId, ulidToUuid(id), member.id, via],
+      ),
+    );
+  const submitted = await world.client
+    .post(
+      `/api/outlets/${encodeURIComponent(outletId)}/pos/orders/${id}/submit`,
+    )
+    .set(world.headers)
+    .set(originHeader)
+    .send({
+      idempotencyKey: randomUUID(),
+      expectedStatus: created.body.data.status as string,
+    });
+  expect(submitted.status, JSON.stringify(submitted.body)).toBe(200);
+  return { id, outletId, status: submitted.body.data.status as string };
+}
+
+const tender = (
+  order: CreatedOrder,
+  body: Record<string, unknown>,
+  key = randomUUID(),
+) =>
+  world.client
+    .post(
+      `/api/outlets/${encodeURIComponent(order.outletId)}/pos/orders/${order.id}/tenders`,
+    )
+    .set(world.headers)
+    .set(originHeader)
+    .send({ idempotencyKey: key, expectedStatus: order.status, ...body });
+
+const credit = (order: CreatedOrder, key?: string) =>
+  tender(order, { method: "wfc_credit" }, key);
+
+const errorCodeOf = (body: { error?: { code?: string }; code?: string }) =>
+  body.error?.code ?? body.code;
+
+async function tenderRows(order: CreatedOrder) {
+  return (
+    await asTenant(world.tenant.tenantId, (pg) =>
+      pg.query<{ id: string; method: string; status: string; amount: string }>(
+        `SELECT id, method, status, amount_idr::text AS amount FROM pos_order_tenders
+          WHERE tenant_id = $1 AND order_id = $2 ORDER BY requested_at`,
+        [world.tenant.tenantId, ulidToUuid(order.id)],
+      ),
+    )
+  ).rows;
+}
+
+/** A refusal wrote nothing: no tender and no redeem row beyond the grant. */
+async function expectNothingSpent(
+  order: CreatedOrder,
+  claimId: string,
+  left: number,
+) {
+  expect(await tenderRows(order)).toHaveLength(0);
+  expect(await balance(claimId)).toBe(left);
+  expect((await entries(claimId)).filter((e) => e.type !== "grant")).toEqual(
+    [],
+  );
+}
+
+// ---- the tender ---------------------------------------------------------------
+
+describe("wfc_credit tender", () => {
+  it("covers food and drink up to the credit; the rest is another tender", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, { creditIdr: 20_000 });
+    const order = await newOrder(member, [[world.kopi, 2]]);
+
+    const response = await credit(order);
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    const rows = await tenderRows(order);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      method: "wfc_credit",
+      status: "captured",
+      amount: "20000",
+    });
+    // Spent whole: nothing left, one redeem keyed by the tender.
+    expect(await balance(claim)).toBe(0);
+    const ledger = await entries(claim);
+    expect(ledger.map((e) => e.type)).toEqual(["grant", "redeem"]);
+    expect(ledger[1]).toMatchObject({
+      amount_idr: "20000",
+      source_id: rows[0]!.id,
+    });
+    // The order is not paid by the credit alone: the member owes the rest.
+    expect(response.body.data.order.status).not.toBe("completed");
+  });
+
+  it("never covers more than the food and drink without tax, nor the balance", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    // A big credit; the order sells Kopi x2 (Rp50.000) and a Tote Bag (Rp40.000).
+    const claim = await seedClaim(member, { creditIdr: 500_000 });
+    const order = await newOrder(member, [
+      [world.kopi, 2],
+      [world.merch, 1],
+    ]);
+    const response = await credit(order);
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    const [row] = await tenderRows(order);
+    // 50.000 of 90.000 is food and drink; no tax, no service charge in it.
+    expect(row!.amount).toBe("50000");
+    expect(await balance(claim)).toBe(450_000);
+    // A second ask on the same bill finds no room (the cap is per order).
+    const again = await credit(order);
+    expect(again.status).toBe(409);
+    expect(errorCodeOf(again.body)).toBe("WFC_CREDIT_NOTHING_TO_SPEND");
+    expect(await balance(claim)).toBe(450_000);
+  });
+
+  it("refuses an order with no food or drink, writing nothing", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    const order = await newOrder(member, [[world.merch, 1]]);
+    const response = await credit(order);
+    expect(response.status).toBe(409);
+    expect(errorCodeOf(response.body)).toBe("WFC_CREDIT_NOTHING_TO_SPEND");
+    await expectNothingSpent(order, claim, 20_000);
+  });
+
+  it.each<[string, ClaimOptions]>([
+    ["not checked in yet", { status: "confirmed" }],
+    ["a slot that has not begun", { startSec: 600, endSec: 3600 }],
+    ["a slot that has ended", { startSec: -3600, endSec: -60 }],
+  ])("refuses a claim with %s", async (_label, options) => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, { ...options, grant: false });
+    const order = await newOrder(member, [[world.kopi, 2]]);
+    const response = await credit(order);
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(errorCodeOf(response.body)).toBe("WFC_CREDIT_NO_CLAIM");
+    expect(await tenderRows(order)).toHaveLength(0);
+    expect(await entries(claim)).toEqual([]);
+  });
+
+  it("refuses the claim of another member and the claim of another outlet", async () => {
+    const mine = await seedMember(world.tenant.tenantId);
+    const other = await seedMember(world.tenant.tenantId);
+    const theirs = await seedClaim(other);
+    const order = await newOrder(mine, [[world.kopi, 2]]);
+    const response = await credit(order);
+    expect(response.status).toBe(409);
+    expect(errorCodeOf(response.body)).toBe("WFC_CREDIT_NO_CLAIM");
+    expect(await balance(theirs)).toBe(20_000);
+
+    // Same member, a claim of a second outlet of the tenant.
+    const outlet2 = randomUUID();
+    await owner.query(
+      `INSERT INTO outlets (id, tenant_id, brand_id, legal_entity_id, code, name, address, timezone, opening_hours, status)
+       SELECT $1, tenant_id, brand_id, legal_entity_id, $2, 'Outlet dua', 'Jl. Uji 2', timezone, opening_hours, 'active'
+         FROM outlets WHERE id = $3`,
+      [
+        outlet2,
+        `WC${randomUUID().slice(0, 6).toUpperCase()}`,
+        world.tenant.outletId,
+      ],
+    );
+    const elsewhere = await seedClaim(mine, { outletId: outlet2 });
+    const second = await newOrder(mine, [[world.kopi, 2]]);
+    const refused = await credit(second);
+    expect(refused.status).toBe(409);
+    expect(errorCodeOf(refused.body)).toBe("WFC_CREDIT_NO_CLAIM");
+    expect(await balance(elsewhere)).toBe(20_000);
+  });
+
+  it("needs proof the member is present: a typed phone is refused", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    const order = await newOrder(member, [[world.kopi, 2]], "phone_lookup");
+    const response = await credit(order);
+    expect(response.status).toBe(409);
+    expect(errorCodeOf(response.body)).toBe("WFC_CREDIT_NEED_MEMBER_PROOF");
+    await expectNothingSpent(order, claim, 20_000);
+    // The app session is proof as well.
+    const pwa = await newOrder(member, [[world.kopi, 2]], "pwa_session");
+    expect((await credit(pwa)).status).toBe(201);
+  });
+
+  it("refuses a bill without a member and a training order", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    const anonymous = await newOrder(null, [[world.kopi, 2]]);
+    expect((await credit(anonymous)).status).toBe(409);
+    const training = await newOrder(member, [[world.kopi, 2]]);
+    await markTraining(world.tenant.tenantId, training.id);
+    const response = await credit(training);
+    expect(response.status).toBe(409);
+    expect(errorCodeOf(response.body)).toBe("WFC_CREDIT_TRAINING_REFUSED");
+    await expectNothingSpent(training, claim, 20_000);
+  });
+
+  it("refuses on an edge process (cloud only)", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    const order = await newOrder(member, [[world.kopi, 2]]);
+    process.env.EDGE_MODE = "true";
+    try {
+      const response = await credit(order);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(errorCodeOf(response.body)).toBe("WFC_CREDIT_NEEDS_CLOUD");
+    } finally {
+      delete process.env.EDGE_MODE;
+    }
+    await expectNothingSpent(order, claim, 20_000);
+  });
+
+  it("a retry with the same key is one redeem", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    const order = await newOrder(member, [[world.kopi, 2]]);
+    const key = randomUUID();
+    const first = await credit(order, key);
+    const second = await credit(order, key);
+    expect(first.status).toBe(201);
+    expect([200, 201]).toContain(second.status);
+    expect(await tenderRows(order)).toHaveLength(1);
+    expect(
+      (await entries(claim)).filter((e) => e.type === "redeem"),
+    ).toHaveLength(1);
+    expect(await balance(claim)).toBe(0);
+  });
+
+  it("two cashiers at once spend the credit once", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, { creditIdr: 30_000 });
+    const a = await newOrder(member, [[world.kopi, 2]]);
+    const b = await newOrder(member, [[world.kopi, 2]]);
+    const results = await Promise.all([credit(a), credit(b)]);
+    expect(results.map((r) => r.status).sort()).toEqual(
+      expect.arrayContaining([201]),
+    );
+    const spent = (await entries(claim))
+      .filter((e) => e.type === "redeem")
+      .reduce((sum, e) => sum + Number(e.amount_idr), 0);
+    // Never more than the credit, whatever the interleaving.
+    expect(spent).toBeLessThanOrEqual(30_000);
+    expect(await balance(claim)).toBe(30_000 - spent);
+    expect(await balance(claim)).toBeGreaterThanOrEqual(0);
+  });
+});
+
+// ---- give back ----------------------------------------------------------------
+
+describe("giving the credit back", () => {
+  async function spend(options: ClaimOptions = {}) {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, options);
+    const order = await newOrder(member, [[world.kopi, 2]]);
+    expect((await credit(order)).status).toBe(201);
+    const [row] = await tenderRows(order);
+    return { claim, tenderId: row!.id };
+  }
+
+  const restore = (tenderId: string) =>
+    withTenant(db, scopedContext(), (tx) =>
+      restoreOneWfcCredit(tx, scopedContext(), {
+        tenderId,
+        outletId: world.tenant.outletId,
+        actorUserId: world.cashierId,
+        now: new Date(),
+      }),
+    );
+
+  it("restores once on the claim's business day", async () => {
+    const { claim, tenderId } = await spend();
+    expect(await balance(claim)).toBe(0);
+    expect(await restore(tenderId)).toBe("restored");
+    expect(await balance(claim)).toBe(20_000);
+    // A second void or a retry gives nothing more back.
+    expect(await restore(tenderId)).toBe("none");
+    expect(await balance(claim)).toBe(20_000);
+    expect(
+      (await entries(claim)).filter((e) => e.type === "restore"),
+    ).toHaveLength(1);
+  });
+
+  it("a finished slot makes the restored credit expire at once, never money", async () => {
+    const { claim, tenderId } = await spend({ endSec: 3 });
+    await new Promise((resolve) => setTimeout(resolve, 3.5 * SECOND));
+    expect(await restore(tenderId)).toBe("expired");
+    expect(await balance(claim)).toBe(0);
+    expect((await entries(claim)).map((e) => e.type)).toEqual([
+      "grant",
+      "redeem",
+      "restore",
+      "expire",
+    ]);
+  }, 20_000);
+
+  it("a later day restores nothing and leaves a Finance follow-up", async () => {
+    const { claim, tenderId } = await spend({ businessDate: "2026-01-01" });
+    expect(await restore(tenderId)).toBe("finance");
+    expect(await balance(claim)).toBe(0);
+    expect((await entries(claim)).map((e) => e.type)).toEqual([
+      "grant",
+      "redeem",
+    ]);
+    const audit = await owner.query(
+      `SELECT 1 FROM audit_logs
+        WHERE tenant_id = $1 AND event->>'action' = 'wfc_credit.restore_needs_finance'
+          AND event->>'objectId' = $2`,
+      [world.tenant.tenantId, claim],
+    );
+    expect(audit.rowCount).toBe(1);
+  });
+});
+
+// ---- the ledger ---------------------------------------------------------------
+
+describe("credit ledger guard", () => {
+  const insert = (
+    claimId: string,
+    type: string,
+    amount: number,
+    sourceId: string | null = null,
+  ) =>
+    asTenant(world.tenant.tenantId, (pg) =>
+      pg.query(
+        `INSERT INTO wfc_credit_entries (tenant_id, outlet_id, reservation_id, customer_profile_id, type, amount_idr, source_id)
+         SELECT tenant_id, outlet_id, id, customer_profile_id, $2, $3, $4
+           FROM wfc_seat_reservations WHERE id = $1`,
+        [claimId, type, amount, sourceId],
+      ),
+    );
+
+  it("the grant is once, as sold, and only for a checked-in claim", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    await expect(insert(claim, "grant", 20_000)).rejects.toThrow();
+    const wrong = await seedClaim(member, { grant: false, startSec: -600 });
+    await expect(insert(wrong, "grant", 99_999)).rejects.toThrow();
+    const pending = await seedClaim(member, {
+      status: "confirmed",
+      grant: false,
+    });
+    await expect(insert(pending, "grant", 20_000)).rejects.toThrow();
+    expect(await entries(claim)).toHaveLength(1);
+  });
+
+  it("a redeem cannot pass the balance; a restore must match its redeem", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    await expect(
+      insert(claim, "redeem", 20_001, randomUUID()),
+    ).rejects.toThrow();
+    const tenderId = randomUUID();
+    await insert(claim, "redeem", 5_000, tenderId);
+    await expect(
+      insert(claim, "redeem", 15_001, randomUUID()),
+    ).rejects.toThrow();
+    await expect(insert(claim, "restore", 4_000, tenderId)).rejects.toThrow();
+    await expect(
+      insert(claim, "restore", 5_000, randomUUID()),
+    ).rejects.toThrow();
+    await insert(claim, "restore", 5_000, tenderId);
+    // One restore per tender.
+    await expect(insert(claim, "restore", 5_000, tenderId)).rejects.toThrow();
+    expect(await balance(claim)).toBe(20_000);
+  });
+
+  it("the same tender redeems once", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    const tenderId = randomUUID();
+    await insert(claim, "redeem", 1_000, tenderId);
+    await expect(insert(claim, "redeem", 1_000, tenderId)).rejects.toThrow();
+  });
+
+  it("expires only from the slot's end, all of the balance, once", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, { endSec: 2 });
+    await expect(insert(claim, "expire", 20_000)).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 2.5 * SECOND));
+    await expect(insert(claim, "expire", 19_999)).rejects.toThrow();
+    // A redeem after the end is refused too.
+    await expect(
+      insert(claim, "redeem", 1_000, randomUUID()),
+    ).rejects.toThrow();
+    const swept = await withTenant(db, scopedContext(), (tx) =>
+      expireDueWfcCredits(tx, scopedContext()),
+    );
+    expect(swept).toBeGreaterThanOrEqual(1);
+    expect(await balance(claim)).toBe(0);
+    expect((await entries(claim)).map((e) => e.type)).toEqual([
+      "grant",
+      "expire",
+    ]);
+    await expect(insert(claim, "expire", 1)).rejects.toThrow();
+  }, 20_000);
+
+  it("is append-only", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member);
+    await expect(
+      asTenant(world.tenant.tenantId, (pg) =>
+        pg.query(
+          "UPDATE wfc_credit_entries SET amount_idr = 1 WHERE reservation_id = $1",
+          [claim],
+        ),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      asTenant(world.tenant.tenantId, (pg) =>
+        pg.query("DELETE FROM wfc_credit_entries WHERE reservation_id = $1", [
+          claim,
+        ]),
+      ),
+    ).rejects.toThrow();
+    expect(await balance(claim)).toBe(20_000);
+  });
+});
+
+// ---- the books ----------------------------------------------------------------
+
+describe("order.paid and the journal", () => {
+  const base = {
+    orderId: "01HZ0000000000000000000001",
+    outletId: "0b1f6f0e-8a48-4c0a-b8b2-5a4f0f2f3a11",
+    businessDate: "2026-12-02",
+    channel: "pos" as const,
+    serviceType: "takeaway" as const,
+    grossSalesIdr: 50_000,
+    discountIdr: 0,
+    serviceChargeIdr: 0,
+    pbjtIdr: 5_000,
+    roundingIdr: 0,
+    totalIdr: 55_000,
+    paidCashIdr: 35_000,
+    paidGatewayIdr: 0,
+    paidEdcIdr: 0,
+    paidPointsIdr: 0,
+    shiftId: null,
+    cashierId: null,
+    deviceId: null,
+    paidAt: "2026-12-02T03:00:00.000Z",
+  };
+
+  it("carries the credit as its own bucket that must match the tenders", () => {
+    const ok = orderPaidPayloadSchema.safeParse({
+      ...base,
+      paidWfcCreditIdr: 20_000,
+      tenders: [
+        { method: "cash", amountIdr: 35_000 },
+        { method: "wfc_credit", amountIdr: 20_000 },
+      ],
+    });
+    expect(ok.success, JSON.stringify(ok)).toBe(true);
+    const lying = orderPaidPayloadSchema.safeParse({
+      ...base,
+      paidCashIdr: 55_000,
+      paidWfcCreditIdr: 0,
+      tenders: [
+        { method: "cash", amountIdr: 35_000 },
+        { method: "wfc_credit", amountIdr: 20_000 },
+      ],
+    });
+    expect(lying.success).toBe(false);
+    // An older event without the field is zero.
+    const legacy = orderPaidPayloadSchema.parse({
+      ...base,
+      paidCashIdr: 55_000,
+      tenders: [{ method: "cash", amountIdr: 55_000 }],
+    });
+    expect(legacy.paidWfcCreditIdr).toBe(0);
+  });
+
+  it("debits customer_deposit for the credit and credits it back on refund", () => {
+    const find = (key: string) =>
+      defaultPostingRules.find((rule) => rule.key === key)!;
+    for (const key of ["order.paid", "order.paid#tax_split"])
+      expect(find(key).lines).toContainEqual({
+        role: "customer_deposit",
+        side: "debit",
+        amount: "paidWfcCreditIdr",
+      });
+    for (const key of ["order.refunded", "order.refunded#tax_split"])
+      expect(find(key).lines).toContainEqual({
+        role: "customer_deposit",
+        side: "credit",
+        amount: "refundWfcCreditIdr",
+      });
+  });
+});
