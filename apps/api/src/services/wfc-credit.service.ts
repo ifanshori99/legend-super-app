@@ -85,8 +85,9 @@ export async function wfcCreditBalance(
 }
 
 /**
- * Expires what is left of every claim whose slot has ended (the database clock
- * decides). Safe to repeat; the guard refuses an early or partial expiry.
+ * Expires what is left of every claim whose slot ended in the last 14 days
+ * (the database clock decides; the scan stays bounded, and credit past its slot
+ * cannot be spent anyway). Safe to repeat; the guard refuses an early or partial expiry.
  * Returns the number of claims expired.
  */
 export async function expireDueWfcCredits(
@@ -103,6 +104,7 @@ export async function expireDueWfcCredits(
         ON e.tenant_id = r.tenant_id AND e.reservation_id = r.id
      WHERE r.tenant_id = ${context.tenant.tenantId}::uuid
        AND r.ends_at <= clock_timestamp()
+       AND r.ends_at > clock_timestamp() - interval '14 days'
      GROUP BY r.id, r.outlet_id, r.customer_profile_id
     HAVING sum(CASE WHEN e.type IN ('grant', 'restore')
                     THEN e.amount_idr ELSE -e.amount_idr END) > 0
@@ -222,6 +224,23 @@ export async function wfcFnbCapOfOrder(
 }
 
 /**
+ * The ledger guard refuses with a check violation (23514) when another move of
+ * the claim got there first; answer it as a refusal (409). Null for any other
+ * error.
+ */
+export function guardRefusal(error: unknown): HttpError | null {
+  const code =
+    (error as { code?: string; cause?: { code?: string } } | null)?.cause
+      ?.code ?? (error as { code?: string } | null)?.code;
+  return code === "23514"
+    ? refused(
+        "WFC_CREDIT_NOTHING_TO_SPEND",
+        "Kredit baru saja dipakai di pesanan lain; coba lagi.",
+      )
+    : null;
+}
+
+/**
  * After a void of a line or a discount reprices a bill that already took
  * credit: the credit may never exceed the food and drink share of the new
  * bill (the cap at the tender). Throws 409 with nothing to undo, the caller's
@@ -329,16 +348,21 @@ export async function settleWfcCreditTender(
         : "Tidak ada kredit yang bisa dipakai untuk pesanan ini.",
     );
   const tenderId = randomUUID();
-  // The guard locks the claim's ledger and refuses anything over the balance.
-  await tx.insert(wfcCreditEntries).values({
-    tenantId,
-    outletId: claim.outletId,
-    reservationId: claim.id,
-    customerProfileId: claim.customerProfileId,
-    type: "redeem",
-    amountIdr: idr(amountIdr),
-    sourceId: tenderId,
-  });
+  // The guard locks the claim's ledger and refuses anything over the balance
+  // (a second cashier who read the same balance): a 409, never a 500.
+  try {
+    await tx.insert(wfcCreditEntries).values({
+      tenantId,
+      outletId: claim.outletId,
+      reservationId: claim.id,
+      customerProfileId: claim.customerProfileId,
+      type: "redeem",
+      amountIdr: idr(amountIdr),
+      sourceId: tenderId,
+    });
+  } catch (error) {
+    throw guardRefusal(error) ?? error;
+  }
   return { amountIdr, tenderId };
 }
 
@@ -431,10 +455,13 @@ export async function restoreOneWfcCredit(
       ),
     );
   if (!claim) return "none";
-  const today = await wfcBusinessDate(tx, context, input.outletId, input.now);
+  // The database clock decides the day and the slot's end, never the caller's.
+  const [clock] = (await tx.execute(sql`SELECT clock_timestamp() AS now`)).rows;
+  const dbNow = new Date(String(clock?.now));
+  const today = await wfcBusinessDate(tx, context, input.outletId, dbNow);
   if (today !== claim.businessDate) {
     // A later day: the credit does not come back and never becomes money.
-    await auditFacility(tx, context, input.actorUserId, input.now, {
+    await auditFacility(tx, context, input.actorUserId, dbNow, {
       action: "wfc_credit.restore_needs_finance",
       objectType: "wfc_claim",
       objectId: claim.id,
@@ -454,8 +481,7 @@ export async function restoreOneWfcCredit(
     sourceId: input.tenderId,
   });
   // The slot is over: the credit that came back is gone at once.
-  const [clock] = (await tx.execute(sql`SELECT clock_timestamp() AS now`)).rows;
-  if (new Date(String(clock?.now)) >= claim.endsAt) {
+  if (dbNow >= claim.endsAt) {
     const balance = await wfcCreditBalance(tx, tenantId, claim.id);
     if (balance > 0)
       await tx.insert(wfcCreditEntries).values({

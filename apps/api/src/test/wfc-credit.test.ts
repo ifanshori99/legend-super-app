@@ -59,6 +59,7 @@ import {
   expireDueWfcCredits,
   grantWfcCredit,
   assertWfcCreditWithinCap,
+  guardRefusal,
   restoreOneWfcCredit,
   sweepWfcCredits,
   wfcCreditBalance,
@@ -692,15 +693,24 @@ describe("wfc_credit tender", () => {
     expect(await balance(claim)).toBe(0);
   });
 
+  it("answers a guard refusal as a 409, not a server error", () => {
+    expect(guardRefusal({ cause: { code: "23514" } })).toMatchObject({
+      status: 409,
+      code: "WFC_CREDIT_NOTHING_TO_SPEND",
+    });
+    expect(guardRefusal({ code: "23514" })).not.toBeNull();
+    expect(guardRefusal({ cause: { code: "40001" } })).toBeNull();
+    expect(guardRefusal(new Error("x"))).toBeNull();
+  });
+
   it("two cashiers at once spend the credit once", async () => {
     const member = await seedMember(world.tenant.tenantId);
     const claim = await seedClaim(member, { creditIdr: 30_000 });
     const a = await newOrder(member, [[world.kopi, 2]]);
     const b = await newOrder(member, [[world.kopi, 2]]);
     const results = await Promise.all([credit(a), credit(b)]);
-    expect(results.map((r) => r.status).sort()).toEqual(
-      expect.arrayContaining([201]),
-    );
+    // One wins; the other is refused (409), never a server error.
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
     const spent = (await entries(claim))
       .filter((e) => e.type === "redeem")
       .reduce((sum, e) => sum + Number(e.amount_idr), 0);
@@ -758,6 +768,20 @@ describe("giving the credit back", () => {
       "expire",
     ]);
   }, 20_000);
+
+  it("reads the business day from the database clock, not the caller's", async () => {
+    const { claim, tenderId } = await spend();
+    const result = await withTenant(db, scopedContext(), (tx) =>
+      restoreOneWfcCredit(tx, scopedContext(), {
+        tenderId,
+        outletId: world.tenant.outletId,
+        actorUserId: world.cashierId,
+        now: new Date("2026-01-01T03:00:00Z"),
+      }),
+    );
+    expect(result).toBe("restored");
+    expect(await balance(claim)).toBe(20_000);
+  });
 
   it("a void after the sweep already expired the rest still gives an expired result", async () => {
     const { claim, tenderId } = await spend({ creditIdr: 70_000, endSec: 3 });
@@ -1041,6 +1065,21 @@ describe("credit ledger guard", () => {
     ]);
     expect((await entries(running)).map((e) => e.type)).toEqual(["grant"]);
   }, 20_000);
+
+  it("the sweep looks back 14 days only, so the scan stays bounded", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const old = await seedClaim(member, {
+      startSec: -20 * 86_400,
+      endSec: -15 * 86_400,
+    });
+    const recent = await seedClaim(member, {
+      startSec: -2 * 86_400,
+      endSec: -86_400,
+    });
+    expect(await sweepWfcCredits(scopedContext())).toBeGreaterThanOrEqual(1);
+    expect(await balance(recent)).toBe(0);
+    expect(await balance(old)).toBe(20_000);
+  });
 
   it("is append-only", async () => {
     const member = await seedMember(world.tenant.tenantId);
