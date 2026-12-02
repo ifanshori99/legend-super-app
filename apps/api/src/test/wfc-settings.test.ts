@@ -92,8 +92,37 @@ async function assign(tenantId: string, userId: string, roleId: string) {
   );
 }
 
+/** The Owner and General Manager template roles of the tenant (S15). */
+async function templateRole(
+  tenantId: string,
+  key: "owner" | "general_manager",
+  permissions: string[],
+) {
+  const found = await owner.query<{ id: string }>(
+    "SELECT id FROM roles WHERE tenant_id = $1 AND template_key = $2",
+    [tenantId, key],
+  );
+  if (found.rows[0]) return found.rows[0].id;
+  const roleId = randomUUID();
+  await owner.query(
+    `INSERT INTO roles (id, tenant_id, name, is_template, template_key, permissions, allowed_scope_types)
+     VALUES ($1, $2, $3, true, $4, $5, '["tenant"]')`,
+    [roleId, tenantId, `Template ${key}`, key, JSON.stringify(permissions)],
+  );
+  return roleId;
+}
+
 async function setup() {
   const world = await createWorld();
+  const ownerTemplate = await templateRole(world.tenantId, "owner", [
+    ...APPROVER,
+    ...POLICY,
+  ]);
+  const gmTemplate = await templateRole(
+    world.tenantId,
+    "general_manager",
+    APPROVER,
+  );
   const approverRole = await seedRole(world.tenantId, APPROVER);
   await owner.query(
     `INSERT INTO approval_policies (tenant_id, action_type, threshold_idr, approver_role_id, levels)
@@ -101,13 +130,13 @@ async function setup() {
     [world.tenantId, approverRole],
   );
   const proposerRole = await seedRole(world.tenantId, PROPOSER);
+  // Crossed (S15): the proposer is an Owner, the approver a General Manager.
   const proposer = await seedUser(world.tenantId, proposerRole);
+  await assign(world.tenantId, proposer, ownerTemplate);
   const approver = await seedUser(world.tenantId, approverRole);
-  await assign(
-    world.tenantId,
-    approver,
-    await seedRole(world.tenantId, POLICY),
-  );
+  await assign(world.tenantId, approver, gmTemplate);
+  const policyRole = await seedRole(world.tenantId, POLICY);
+  await assign(world.tenantId, approver, policyRole);
   // Can decide in the inbox but holds no wfc.policy.manage.
   const decideOnly = await seedUser(world.tenantId, approverRole);
   const zoneId = randomUUID();
@@ -122,7 +151,20 @@ async function setup() {
   const today = await withTenant(db, world.context, (tx) =>
     wfcBusinessDate(tx, world.context, world.outletA, new Date()),
   );
-  return { world, proposer, approver, decideOnly, zoneId, facilityId, today };
+  return {
+    world,
+    proposer,
+    approver,
+    decideOnly,
+    zoneId,
+    facilityId,
+    today,
+    ownerTemplate,
+    gmTemplate,
+    approverRole,
+    proposerRole,
+    policyRole,
+  };
 }
 type Setup = Awaited<ReturnType<typeof setup>>;
 
@@ -629,5 +671,135 @@ describe("review K W1b", () => {
     });
     expect(await apply(s, old.chainId)).toBeNull();
     expect(await versionCount(s)).toBe(1);
+  });
+});
+
+/** The approval.resolved event the outbox holds for a chain. */
+async function resolvedEvent(s: Setup, chainId: string) {
+  const { rows } = await owner.query(
+    `SELECT event FROM domain_event_outbox
+      WHERE tenant_id = $1 AND destination = 'cloud-sync'
+        AND event ->> 'name' = 'approval.resolved'
+        AND event -> 'payload' ->> 'chainId' = $2`,
+    [s.world.tenantId, chainId],
+  );
+  expect(rows).toHaveLength(1);
+  return rows[0].event;
+}
+
+describe("S15: GM and Owner approve each other (review K W2 no. 6)", () => {
+  /** A user holding the proposer / approver powers plus the given template. */
+  async function person(
+    s: Setup,
+    template: string | null,
+    extra: string[],
+  ): Promise<string> {
+    const userId = await seedUser(s.world.tenantId, extra[0]);
+    for (const roleId of extra.slice(1))
+      await assign(s.world.tenantId, userId, roleId);
+    if (template) await assign(s.world.tenantId, userId, template);
+    return userId;
+  }
+
+  /** Proposes as `proposer`, decides as `approver`, returns the apply result. */
+  async function run(s: Setup, proposer: string, approver: string) {
+    const proposal = await proposeWfcSettings(
+      s.world.context,
+      proposer,
+      numbers(s),
+    );
+    await decide(s, approver, proposal.chainId);
+    return { proposal, applied: await apply(s, proposal.chainId) };
+  }
+
+  it("Owner proposes, another Owner approves: nothing is written", async () => {
+    const s = await setup();
+    const otherOwner = await person(s, s.ownerTemplate, [s.approverRole]);
+    const { proposal, applied } = await run(s, s.proposer, otherOwner);
+    expect(applied).toBeNull();
+    expect(await versionCount(s)).toBe(0);
+    expect(
+      await failure(
+        applyWfcSettings(s.world.context, s.proposer, {
+          chainId: proposal.chainId,
+        }),
+      ),
+    ).toMatchObject({ status: 409, code: "WFC_SETTINGS_NOT_APPROVED" });
+    // The same approval event applies nothing either.
+    await handleWfcSettingsApprovalResolved(
+      s.world.context,
+      await resolvedEvent(s, proposal.chainId),
+    );
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("GM proposes, another GM approves: nothing is written", async () => {
+    const s = await setup();
+    const gmProposer = await person(s, s.gmTemplate, [
+      s.proposerRole,
+      s.policyRole,
+    ]);
+    const { applied } = await run(s, gmProposer, s.approver);
+    expect(applied).toBeNull();
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("GM proposes, an Owner approves: written, with both people on the row", async () => {
+    const s = await setup();
+    const gmProposer = await person(s, s.gmTemplate, [
+      s.proposerRole,
+      s.policyRole,
+    ]);
+    const ownerApprover = await person(s, s.ownerTemplate, [s.approverRole]);
+    const { proposal, applied } = await run(s, gmProposer, ownerApprover);
+    expect(applied?.id).toBe(proposal.settingsId);
+    const [row] = (
+      await owner.query<{ proposed_by: string; approved_by: string }>(
+        "SELECT proposed_by, approved_by FROM wfc_business_settings WHERE id = $1",
+        [proposal.settingsId],
+      )
+    ).rows;
+    expect(row).toEqual({
+      proposed_by: gmProposer,
+      approved_by: ownerApprover,
+    });
+  });
+
+  it("Owner proposes, a GM approves: written", async () => {
+    const s = await setup();
+    const { proposal, applied } = await run(s, s.proposer, s.approver);
+    expect(applied?.id).toBe(proposal.settingsId);
+  });
+
+  it("an approver who is neither Owner nor GM is turned away, even with wfc.policy.manage", async () => {
+    const s = await setup();
+    const admin = await person(s, null, [s.approverRole, s.policyRole]);
+    const { applied } = await run(s, s.proposer, admin);
+    expect(applied).toBeNull();
+    expect(await versionCount(s)).toBe(0);
+  });
+
+  it("the same person cannot approve their own proposal, whatever roles they hold", async () => {
+    const s = await setup();
+    // One person: Owner and GM at once, may propose and may decide.
+    const both = await person(s, s.ownerTemplate, [
+      s.proposerRole,
+      s.approverRole,
+      s.policyRole,
+      s.gmTemplate,
+    ]);
+    const proposal = await proposeWfcSettings(
+      s.world.context,
+      both,
+      numbers(s),
+    );
+    await decide(s, both, proposal.chainId).catch(() => undefined);
+    expect(await apply(s, proposal.chainId)).toBeNull();
+    expect(
+      await failure(
+        applyWfcSettings(s.world.context, both, { chainId: proposal.chainId }),
+      ),
+    ).toMatchObject({ status: 409, code: "WFC_SETTINGS_NOT_APPROVED" });
+    expect(await versionCount(s)).toBe(0);
   });
 });
