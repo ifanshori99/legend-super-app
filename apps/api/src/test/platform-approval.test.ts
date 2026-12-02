@@ -4,7 +4,7 @@
 // HTTP tests run the real Express app and Better Auth.
 import { randomBytes, randomUUID } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { cafeLegendAccessFixtures } from "@starter/shared/access";
 import { cafeLegendPlatformFixtures } from "@starter/shared/platform";
 import {
@@ -846,6 +846,106 @@ describe("legend-y5q deadline and cancellation", () => {
         (row) => row.name === "approval.resolved",
       ),
     ).toHaveLength(0);
+  });
+
+  it("legend-ijy8u a decision whose deadline passes while it waits for the chain lock is refused", async () => {
+    const opened = await openRequired({
+      actionType: "void",
+      requestedBy: users.cashier,
+      deadlineMinutes: 10,
+      now: new Date(),
+    });
+    // Due two seconds from now (DB clock): still open when decide reads the
+    // row, already past when the lock is released.
+    await owner.query(
+      `UPDATE approval_requests
+         SET created_at = now() - interval '1 hour',
+             deadline_at = now() + interval '2 seconds'
+       WHERE id = $1`,
+      [opened.request.id],
+    );
+    const holder = await owner.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(
+        "SELECT id FROM approval_requests WHERE id = $1 FOR UPDATE",
+        [opened.request.id],
+      );
+      // The app clock runs an hour behind the database clock.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() - 3_600_000 });
+      const deciding = decide(users.supervisor, opened.request.id);
+      const settled = deciding.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await waitForApprovalLockWaiter();
+      await holder.query(
+        `SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+           (SELECT deadline_at - clock_timestamp() FROM approval_requests WHERE id = $1)) + 0.2))`,
+        [opened.request.id],
+      );
+      await holder.query("COMMIT");
+      expect(await settled).toMatchObject({ code: "APPROVAL_REQUEST_EXPIRED" });
+    } finally {
+      vi.useRealTimers();
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release();
+    }
+    expect((await chain(opened.chainId))[0]?.status).toBe("pending");
+  });
+
+  it("legend-ijy8u the next level is stamped with the database time after the lock, not the time before it", async () => {
+    const opened = await openRequired({
+      actionType: "refund",
+      requestedBy: users.cashier,
+      amountIdr: 750_000,
+      deadlineMinutes: 10,
+      now: new Date(),
+    });
+    const holder = await owner.connect();
+    let released: Date;
+    try {
+      await holder.query("BEGIN");
+      await holder.query(
+        "SELECT id FROM approval_requests WHERE id = $1 FOR UPDATE",
+        [opened.request.id],
+      );
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() - 3_600_000 });
+      const deciding = decide(users.supervisor, opened.request.id);
+      const settled = deciding.then(
+        () => undefined,
+        () => undefined,
+      );
+      await waitForApprovalLockWaiter();
+      await holder.query("SELECT pg_sleep(1.2)");
+      const { rows } = await holder.query<{ at: Date }>(
+        "SELECT clock_timestamp() AS at",
+      );
+      released = rows[0]!.at;
+      await holder.query("COMMIT");
+      await settled;
+      await deciding;
+    } finally {
+      vi.useRealTimers();
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release();
+    }
+    const { rows } = await owner.query<{
+      level: number;
+      created_at: Date;
+      decided_at: Date | null;
+    }>(
+      `SELECT level, created_at, decided_at FROM approval_requests
+        WHERE chain_id = $1 ORDER BY level`,
+      [opened.chainId],
+    );
+    expect(rows.map((row) => row.level)).toEqual([1, 2]);
+    expect(rows[0]!.decided_at!.getTime()).toBeGreaterThanOrEqual(
+      released.getTime(),
+    );
+    expect(rows[1]!.created_at.getTime()).toBeGreaterThanOrEqual(
+      released.getTime(),
+    );
   });
 
   it("legend-y5q the source module cancels its own request, idempotently; another module cannot", async () => {

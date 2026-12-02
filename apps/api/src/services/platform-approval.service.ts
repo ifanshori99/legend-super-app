@@ -98,6 +98,7 @@ import {
 } from "../db/schema";
 import type { ApprovalStepSnapshot } from "../db/schema/platform-approval";
 import { withTenant } from "../db/tenant";
+import { readDbClock } from "./access.service";
 import { recordAudit } from "./audit-writer";
 import { appendOutbox } from "./core-outbox";
 import {
@@ -1513,9 +1514,10 @@ export async function decideApprovalRequest(
     // scope, chain and role-assignment locks, so every time-based check below
     // uses a clock read after the LAST lock. Fail safe: the later of the
     // caller's options.now, a refund fact time taken before the lock, and the
-    // server clock wins; the server clock is never skipped, even when the
-    // caller passes an older options.now.
-    const serverAt = new Date(Date.now());
+    // database clock wins; the database clock is never skipped, even when the
+    // caller passes an older options.now. The DB clock is the one that stamps
+    // deadlines and assignment validity; the app server's can differ.
+    const serverAt = await readDbClock(tx);
     let checkAt = serverAt;
     if (now.getTime() > checkAt.getTime()) checkAt = now;
     if (decisionAt.getTime() > checkAt.getTime()) checkAt = decisionAt;
