@@ -51,48 +51,37 @@ export type HeldIssueRow = {
 const asDate = (value: unknown): Date =>
   value instanceof Date ? value : new Date(String(value));
 
+export type HeldIssuesOptions = {
+  outletId?: string;
+  after?: [string, string] | null;
+  afterIssueId?: string | null;
+  onlyReplayable?: boolean;
+  graceSeconds?: number;
+  limit: number;
+  order?: "newest" | "issue";
+};
+
 /**
+ * The held-issues statement (exported so a test can EXPLAIN the real one).
+ *
  * Issues of the tenant that are held right now: resolved as a manual refund,
  * not rejected, no refund of it live or completed, and whose latest block audit
- * row says `held_by_refund_hold`. Driven from `refund_recon_holds` (a small
- * table) to the orders its payments belong to, so the scan never walks every
- * issue. Newest held first; `after` is the keyset of the last row seen.
+ * row says `held_by_refund_hold`. legend-nu06m: driven from the issues nobody
+ * filed a refund for (a partial index, and only the few still waiting), not from
+ * every hold ever closed; each such issue reaches its holds by one index probe
+ * per way its order is tied to a payment (a UNION of branches, not an OR join);
+ * the audit rows are read only for issues that have a hold, in one pass for all
+ * of them, and the replay failure only from the held row onward. Newest held first; `after` is the
+ * keyset of the last row seen.
  */
-export async function heldIssues(
-  tx: Tx,
-  tenantId: string,
-  options: {
-    outletId?: string;
-    after?: [string, string] | null;
-    afterIssueId?: string | null;
-    onlyReplayable?: boolean;
-    graceSeconds?: number;
-    limit: number;
-    order?: "newest" | "issue";
-  },
-): Promise<HeldIssueRow[]> {
+export function heldIssuesQuery(tenantId: string, options: HeldIssuesOptions) {
   const order = options.order ?? "newest";
-  const result = await tx.execute(sql`
-    WITH rel AS (
+  return sql`
+    WITH waiting AS (
       SELECT i.id AS issue_id, i.order_id, i.outlet_id,
-             coalesce(i.resolved_at, i.created_at) AS since,
-             h.id AS hold_id, h.payment_intent_id AS intent_id,
-             h.flagged_at, h.resolved_at
-        FROM refund_recon_holds h
-        JOIN payment_intents pi
-          ON pi.tenant_id = h.tenant_id AND pi.id = h.payment_intent_id
-        JOIN orders o
-          ON o.tenant_id = h.tenant_id
-         AND (o.payment_intent_id = h.payment_intent_id
-              OR pi.order_id = o.id
-              OR (o.payment_link_id IS NOT NULL
-                  AND pi.payment_link_id = o.payment_link_id)
-              OR EXISTS (SELECT 1 FROM order_issue_charges c
-                          WHERE c.tenant_id = o.tenant_id AND c.order_id = o.id
-                            AND c.payment_intent_id = h.payment_intent_id))
-        JOIN order_issues i
-          ON i.tenant_id = o.tenant_id AND i.order_id = o.id
-       WHERE h.tenant_id = ${tenantId}
+             coalesce(i.resolved_at, i.created_at) AS since
+        FROM order_issues i
+       WHERE i.tenant_id = ${tenantId}
          AND i.resolution = 'manual_refund'
          AND i.status = 'resolved'
          AND i.refund_rejected_at IS NULL
@@ -100,9 +89,85 @@ export async function heldIssues(
          AND NOT EXISTS (SELECT 1 FROM payment_refunds r
                           WHERE r.tenant_id = i.tenant_id
                             AND r.order_issue_id = i.id AND r.status <> 'failed')
+    ), rel AS (
+      SELECT w.issue_id, w.order_id, w.outlet_id, w.since,
+             h.id AS hold_id, h.payment_intent_id AS intent_id,
+             h.flagged_at, h.resolved_at
+        FROM waiting w
+        JOIN orders o ON o.tenant_id = ${tenantId} AND o.id = w.order_id
+        CROSS JOIN LATERAL (
+          SELECT h.id, h.payment_intent_id, h.flagged_at, h.resolved_at
+            FROM refund_recon_holds h
+           WHERE h.tenant_id = ${tenantId}
+             AND h.payment_intent_id = o.payment_intent_id
+          UNION
+          SELECT h.id, h.payment_intent_id, h.flagged_at, h.resolved_at
+            FROM payment_intents pi
+            JOIN refund_recon_holds h
+              ON h.tenant_id = pi.tenant_id AND h.payment_intent_id = pi.id
+           WHERE pi.tenant_id = ${tenantId} AND pi.order_id = o.id
+          UNION
+          SELECT h.id, h.payment_intent_id, h.flagged_at, h.resolved_at
+            FROM payment_intents pi
+            JOIN refund_recon_holds h
+              ON h.tenant_id = pi.tenant_id AND h.payment_intent_id = pi.id
+           WHERE pi.tenant_id = ${tenantId}
+             AND o.payment_link_id IS NOT NULL
+             AND pi.payment_link_id = o.payment_link_id
+          UNION
+          SELECT h.id, h.payment_intent_id, h.flagged_at, h.resolved_at
+            FROM order_issue_charges c
+            JOIN refund_recon_holds h
+              ON h.tenant_id = c.tenant_id AND h.payment_intent_id = c.payment_intent_id
+           WHERE c.tenant_id = ${tenantId} AND c.order_id = o.id
+        ) h
+    ), cases AS MATERIALIZED (
+      SELECT DISTINCT issue_id, since FROM rel
+    ), block_rows AS MATERIALIZED (
+      -- Every block audit row of the window, read once (not one range scan per
+      -- issue: the audit table is row level secured, so no index on the object
+      -- id can serve). The window starts at the oldest waiting issue.
+      SELECT a.id, a.created_at, a.event, a.event->>'objectId' AS object_id
+        FROM audit_logs a
+       WHERE a.tenant_id = ${tenantId}
+         AND a.created_at >= (SELECT min(since) FROM cases) - interval '1 day'
+         AND a.event->>'action' IN (${AUDIT_BLOCKED}, ${AUDIT_REFILE_BLOCKED})
+    ), latest_block AS MATERIALIZED (
+      SELECT DISTINCT ON (c.issue_id) c.issue_id, b.created_at, b.event
+        FROM cases c
+        JOIN block_rows b
+          ON b.object_id = c.issue_id::text
+         -- Written after the issue was resolved: bounds the rows to one issue.
+         AND b.created_at >= c.since - interval '1 day'
+       ORDER BY c.issue_id, b.created_at DESC, b.id DESC
+    ), blocked AS MATERIALIZED (
+      SELECT b.issue_id, b.created_at AS held_at,
+             b.event->'maskedChanges'->'after'->>'blockedReason' AS reason,
+             coalesce(
+               (b.event->'maskedChanges'->'after'->>'wantedIdr')::bigint,
+               (SELECT x.amount_idr FROM payment_refunds x
+                 WHERE x.tenant_id = ${tenantId}
+                   AND x.order_issue_id = b.issue_id
+                   AND x.status = 'failed'
+                 ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
+               0) AS wanted_idr
+        FROM latest_block b
+    ), failure_rows AS MATERIALIZED (
+      SELECT a.created_at, a.event->>'objectId' AS object_id
+        FROM audit_logs a
+       WHERE a.tenant_id = ${tenantId}
+         AND a.created_at >= (SELECT min(held_at) FROM blocked)
+         AND a.event->>'action' = ${AUDIT_REPLAY_FAILED}
+    ), failed AS (
+      -- A replay failure counts only when it is not older than the held row.
+      SELECT DISTINCT k.issue_id
+        FROM blocked k
+        JOIN failure_rows f
+          ON f.object_id = k.issue_id::text AND f.created_at >= k.held_at
+       WHERE k.reason = ${HELD_BLOCK}
     ), held AS (
       SELECT r.issue_id, r.order_id, r.outlet_id,
-             b.held_at, b.wanted_idr, f.failed_at,
+             k.held_at, k.wanted_idr, (f.issue_id IS NOT NULL) AS replay_failed,
              (array_agg(r.hold_id ORDER BY r.flagged_at, r.hold_id)
                 FILTER (WHERE r.resolved_at IS NULL))[1] AS open_hold_id,
              (array_agg(r.hold_id ORDER BY r.resolved_at DESC, r.hold_id DESC)
@@ -111,40 +176,14 @@ export async function heldIssues(
                 FILTER (WHERE r.resolved_at IS NOT NULL))[1] AS closed_intent_id,
              extract(epoch FROM now() - max(r.resolved_at)) AS closed_ago
         FROM rel r
-        JOIN LATERAL (
-          SELECT a.created_at AS held_at,
-                 a.event->'maskedChanges'->'after'->>'blockedReason' AS reason,
-                 coalesce(
-                   (a.event->'maskedChanges'->'after'->>'wantedIdr')::bigint,
-                   (SELECT x.amount_idr FROM payment_refunds x
-                     WHERE x.tenant_id = ${tenantId}
-                       AND x.order_issue_id = r.issue_id
-                       AND x.status = 'failed'
-                     ORDER BY x.created_at DESC, x.id DESC LIMIT 1),
-                   0) AS wanted_idr
-            FROM audit_logs a
-           WHERE a.tenant_id = ${tenantId}
-             -- Written after the issue was resolved: bounds the scan to one issue.
-             AND a.created_at >= r.since - interval '1 day'
-             AND a.event->>'objectId' = r.issue_id::text
-             AND a.event->>'action' IN (${AUDIT_BLOCKED}, ${AUDIT_REFILE_BLOCKED})
-           ORDER BY a.created_at DESC, a.id DESC
-           LIMIT 1
-        ) b ON b.reason = ${HELD_BLOCK}
-        LEFT JOIN LATERAL (
-          SELECT max(a.created_at) AS failed_at
-            FROM audit_logs a
-           WHERE a.tenant_id = ${tenantId}
-             AND a.created_at >= r.since - interval '1 day'
-             AND a.event->>'objectId' = r.issue_id::text
-             AND a.event->>'action' = ${AUDIT_REPLAY_FAILED}
-        ) f ON true
-       GROUP BY r.issue_id, r.order_id, r.outlet_id, b.held_at, b.wanted_idr,
-                f.failed_at
+        JOIN blocked k ON k.issue_id = r.issue_id AND k.reason = ${HELD_BLOCK}
+        LEFT JOIN failed f ON f.issue_id = r.issue_id
+       GROUP BY r.issue_id, r.order_id, r.outlet_id, k.held_at, k.wanted_idr,
+                f.issue_id
     )
     SELECT issue_id::text AS issue_id, order_id::text AS order_id,
            outlet_id::text AS outlet_id, held_at, wanted_idr::int AS wanted_idr,
-           (failed_at IS NOT NULL AND failed_at >= held_at) AS replay_failed,
+           replay_failed,
            open_hold_id::text AS open_hold_id,
            closed_hold_id::text AS closed_hold_id,
            closed_intent_id::text AS closed_intent_id,
@@ -165,7 +204,15 @@ export async function heldIssues(
        ${options.afterIssueId ? sql`AND issue_id > ${options.afterIssueId}::uuid` : sql``}
      ORDER BY ${order === "issue" ? sql`issue_id` : sql`held_at DESC, issue_id DESC`}
      LIMIT ${options.limit}
-  `);
+  `;
+}
+
+export async function heldIssues(
+  tx: Tx,
+  tenantId: string,
+  options: HeldIssuesOptions,
+): Promise<HeldIssueRow[]> {
+  const result = await tx.execute(heldIssuesQuery(tenantId, options));
   return result.rows.map((row) => ({
     issueId: String(row.issue_id),
     orderId: String(row.order_id),
