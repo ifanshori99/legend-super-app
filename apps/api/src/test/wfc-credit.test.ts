@@ -32,7 +32,12 @@ import {
   establishScopedTenantContext,
   establishTenantContext,
 } from "@starter/shared/core/server";
-import { defaultPostingRules } from "@starter/shared/accounting";
+import {
+  buildJournalLinesFromRule,
+  defaultPostingRules,
+  postingRuleAmountKeys,
+  resolvePostingRule,
+} from "@starter/shared/accounting";
 import { orderPaidPayloadSchema, type PosReceipt } from "@starter/shared/pos";
 import { eq } from "drizzle-orm";
 import { createApp } from "../app.ts";
@@ -68,9 +73,15 @@ import {
 } from "./floor-test-helpers.ts";
 import {
   asTenant,
+  balanceOf,
+  createWorld as createLoyaltyWorld,
+  deliver,
   markTraining,
+  orderPaidEvent,
   owner as memberOwner,
   seedMember,
+  seedOrder,
+  seedProgram,
   type Profile,
 } from "./member-loyalty-helpers.ts";
 
@@ -572,6 +583,57 @@ describe("wfc_credit tender", () => {
     expect(await balance(elsewhere)).toBe(20_000);
   });
 
+  it("refuses a pass whose payment went back through the provider (chargeback)", async () => {
+    const member = await seedMember(world.tenant.tenantId);
+    const claim = await seedClaim(member, { creditIdr: 20_000 });
+    const [row] = (
+      await asTenant(world.tenant.tenantId, (pg) =>
+        pg.query<{ link: string }>(
+          "SELECT payment_link_id::text AS link FROM wfc_seat_reservations WHERE id = $1",
+          [claim],
+        ),
+      )
+    ).rows;
+    const intentId = randomUUID();
+    await asTenant(world.tenant.tenantId, async (pg) => {
+      await pg.query("SET LOCAL session_replication_role = replica");
+      await pg.query(
+        `INSERT INTO payment_intents
+           (id, tenant_id, outlet_id, payment_link_id, reservation_id, method, provider,
+            amount_idr, idempotency_key, provider_ref, status, instructions, paid_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'qris', 'doit', 120000, $6, $7, 'paid', '{}'::jsonb, now(), now() + interval '1 day')`,
+        [
+          intentId,
+          world.tenant.tenantId,
+          world.tenant.outletId,
+          row!.link,
+          claim,
+          `k-${intentId}`,
+          `ref-${intentId}`,
+        ],
+      );
+      await pg.query(
+        `INSERT INTO payment_provider_refunds
+           (id, tenant_id, outlet_id, payment_intent_id, provider, provider_refund_id,
+            provider_payment_ref, amount_idr, source)
+         VALUES ($1, $2, $3, $4, 'doit', $5, $6, 120000, 'refund_webhook')`,
+        [
+          randomUUID(),
+          world.tenant.tenantId,
+          world.tenant.outletId,
+          intentId,
+          `PR-${intentId}`,
+          `ref-${intentId}`,
+        ],
+      );
+    });
+    const order = await newOrder(member, [[world.kopi, 2]]);
+    const response = await credit(order);
+    expect(response.status).toBe(409);
+    expect(errorCodeOf(response.body)).toBe("WFC_CREDIT_NO_CLAIM");
+    await expectNothingSpent(order, claim, 20_000);
+  });
+
   it("needs proof the member is present: a typed phone is refused", async () => {
     const member = await seedMember(world.tenant.tenantId);
     const claim = await seedClaim(member);
@@ -1024,6 +1086,84 @@ describe("order.paid and the journal", () => {
       tenders: [{ method: "cash", amountIdr: 55_000 }],
     });
     expect(legacy.paidWfcCreditIdr).toBe(0);
+  });
+
+  it("earns no points from the credit part (end to end)", async () => {
+    const loyalty = await createLoyaltyWorld();
+    await seedProgram(loyalty.tenantId, { earnSpendIdr: 1_000 });
+    const member = await seedMember(loyalty.tenantId);
+    const orderUlid = await seedOrder(loyalty.tenantId, {
+      outletId: loyalty.outletA,
+      channel: "pos",
+      profileId: member.id,
+      grossSalesIdr: 100_000,
+    });
+    const event = orderPaidEvent(loyalty, {
+      orderUlid,
+      outletId: loyalty.outletA,
+      channel: "pos",
+      grossSalesIdr: 100_000,
+    });
+    await deliver(loyalty, {
+      ...event,
+      payload: {
+        ...event.payload,
+        paidCashIdr: 60_000,
+        paidWfcCreditIdr: 40_000,
+        tenders: [
+          { method: "cash", amountIdr: 60_000 },
+          { method: "wfc_credit", amountIdr: 40_000 },
+        ],
+      },
+    });
+    // 100 000 sold, 40 000 of it paid with credit: 60 points, not 100.
+    expect(await balanceOf(loyalty.tenantId, member.id)).toBe(60);
+  });
+
+  it("posts a balanced journal for a credit order, with the same tax as a cash order", () => {
+    const rule = resolvePostingRule(defaultPostingRules, {
+      eventName: "order.paid",
+    });
+    const map = new Map(
+      rule.lines.map((line, index) => [
+        line.role,
+        `0190a000-0000-7000-8000-${String(index).padStart(12, "0")}`,
+      ]),
+    );
+    const journal = (payload: Record<string, number>) => {
+      const amounts = Object.fromEntries(
+        postingRuleAmountKeys(rule).map((key) => [key, payload[key] ?? 0]),
+      );
+      return buildJournalLinesFromRule(rule, amounts as never, map as never, {
+        outletId: null,
+      });
+    };
+    const common = {
+      grossSalesIdr: 50_000,
+      discountIdr: 0,
+      serviceChargeIdr: 0,
+      pbjtIdr: 5_000,
+      roundingIdr: 0,
+      totalIdr: 55_000,
+    };
+    const cashOrder = journal({ ...common, paidCashIdr: 55_000 });
+    const creditOrder = journal({
+      ...common,
+      paidCashIdr: 35_000,
+      paidWfcCreditIdr: 20_000,
+    });
+    const sum = (lines: typeof cashOrder, key: "debitIdr" | "creditIdr") =>
+      lines.reduce((total, line) => total + Number(line[key] ?? 0), 0);
+    for (const lines of [cashOrder, creditOrder])
+      expect(sum(lines, "debitIdr")).toBe(sum(lines, "creditIdr"));
+    // Revenue and tax lines are the same whatever the tender mix.
+    const taxAndSales = (lines: typeof cashOrder) =>
+      lines
+        .filter((line) => Number(line.creditIdr ?? 0) > 0)
+        .map((line) => [line.accountId, Number(line.creditIdr)])
+        .sort();
+    expect(taxAndSales(creditOrder)).toEqual(taxAndSales(cashOrder));
+    expect(sum(creditOrder, "debitIdr")).toBe(55_000);
   });
 
   it("debits customer_deposit for the credit and credits it back on refund", () => {
