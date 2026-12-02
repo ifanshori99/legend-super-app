@@ -500,7 +500,11 @@ const visitsOf = (world: World, passId: string) =>
   );
 
 /** A held monthly pass with its link and first code. */
-async function buy(s: Shop, scope?: MemberScope, productId = s.monthly) {
+async function buy(
+  s: Shop,
+  scope?: MemberScope,
+  productId: string = s.monthly,
+) {
   const who = scope ?? (await member(s.world));
   const pass = await buyWfcMembership(who, { productId });
   const [row] = await q<{ payment_link_id: string }>(
