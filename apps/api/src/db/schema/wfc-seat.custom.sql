@@ -87,7 +87,7 @@ CREATE TRIGGER "wfc_business_settings_approval_trg"
   BEFORE INSERT ON "wfc_business_settings"
   FOR EACH ROW EXECUTE FUNCTION app.wfc_settings_approval_guard();
 --> statement-breakpoint
--- Replaced by 0547 (wfc-membership.custom.sql) with the monthly visit branch.
+-- Replaced by 0548 (wfc-membership.custom.sql) with the monthly visit branch.
 -- The life of a seat claim. A claim is born pending and unpaid as a copy of its
 -- live product on an open seat; the sale values never change; money never goes
 -- back; only legal status steps. Paid is proven by the payment link: same

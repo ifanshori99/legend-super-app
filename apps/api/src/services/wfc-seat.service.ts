@@ -457,19 +457,7 @@ export async function setWfcSeatStatus(
           ),
         )
         .limit(1);
-      const [pass] = claim
-        ? [claim]
-        : await tx
-            .select({ id: wfcMemberships.id })
-            .from(wfcMemberships)
-            .where(
-              and(
-                eq(wfcMemberships.tenantId, context.tenant.tenantId),
-                eq(wfcMemberships.productId, existing.id),
-              ),
-            )
-            .limit(1);
-      if (pass)
+      if (claim)
         throw new HttpError(
           409,
           "SEAT_IN_USE",
