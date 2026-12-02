@@ -295,7 +295,9 @@ async function itemsOf(
     const covered =
       (await coveredByPeople(tx, row, intentId, cache)).get(row.id) ?? 0;
     const owed =
-      own.owedIdr - Math.min(own.owedIdr, covered) - (closed.get(intentId) ?? 0);
+      own.owedIdr -
+      Math.min(own.owedIdr, covered) -
+      (closed.get(intentId) ?? 0);
     if (owed <= 0) continue;
     items.push(
       contract.posGatewayRefundFollowupViewSchema.parse({

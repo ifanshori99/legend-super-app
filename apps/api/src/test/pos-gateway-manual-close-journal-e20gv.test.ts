@@ -56,13 +56,8 @@ const NOW = new Date("2026-11-08T03:00:00Z");
 const DAY = "2026-10-15T05:00:00.000Z";
 /** The close is approved (the transfer was made) after the POS refund. */
 const APPROVED = "2026-10-16T05:00:00.000Z";
-/** Our refund is decided / the provider fact is recorded after the payment. */
-const AFTER_PAID = "2026-10-16T05:00:00.000Z";
-/** Our refund completes (ref matched) after the fact was recorded. */
-const AFTER_PAID_LATER = "2026-10-16T06:00:00.000Z";
 
 const RECEIPT = 100_000;
-const R_IDR = 30_000;
 
 const FLAGS_ON = JSON.stringify({
   modules: ["accounting"],

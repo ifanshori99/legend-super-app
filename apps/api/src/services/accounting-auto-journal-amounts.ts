@@ -3474,7 +3474,9 @@ export async function autoJournalFactOf(
         refundId: close.posRefundId,
       });
       if (refundState === "pending")
-        throw new AutoJournalSalePending("POS refund journal is not posted yet");
+        throw new AutoJournalSalePending(
+          "POS refund journal is not posted yet",
+        );
       if (refundState === "none")
         throw new AutoJournalSaleMissing("POS refund journal will never post");
       if (close.debitAccount === "customer_deposit") {
