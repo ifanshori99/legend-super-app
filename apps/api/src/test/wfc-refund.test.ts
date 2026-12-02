@@ -35,6 +35,7 @@ import {
   listRefundablePayments,
   refundableBalance,
 } from "../services/payment-admin.service.ts";
+import { listRefundFollowups } from "../services/system-refund-followup.ts";
 import { confirmPayment } from "../services/payment.service.ts";
 import {
   handleWfcPaymentPaid,
@@ -761,5 +762,100 @@ describe("a provider refund before settlement", () => {
     await sweepWfcHolds(s.world.context, new Date(Date.now() + 3 * HOUR));
     expect((await claimOf(s, h.claimId)).status).toBe("cancelled");
     expect(await refundsOf(s, h.linkId)).toEqual([]);
+  });
+});
+
+// ---- architect review P2 (CTO decision) ---------------------------------------
+
+const financeOf = (s: Shop) =>
+  seedActor(s.world.tenantId, [
+    "payment.reconcile",
+    "payment.transaction.view",
+  ]);
+
+const manualRefund = (
+  s: Shop,
+  actor: string,
+  intentId: string,
+  amountIdr: number,
+) => {
+  const key = `wfc3-${randomUUID()}`;
+  return createRefund(
+    s.world.context,
+    actor,
+    {
+      idempotencyKey: key,
+      paymentIntentId: intentId,
+      amountIdr,
+      reason: "Sisa refund pass WFC",
+    } as never,
+    key,
+  );
+};
+
+describe("Finance and the rest of a cancelled pass", () => {
+  it("a failed WFC refund is on the follow-up list", async () => {
+    const s = await shop();
+    const h = await confirmed(s);
+    await cancelMyWfcClaim(
+      h.scope,
+      h.claimId,
+      new Date(h.startsAt.getTime() - 2 * WFC_MEMBER_REFUND_WINDOW_MS),
+    );
+    const [refund] = await refundsOf(s, h.linkId);
+    await owner.query(
+      `UPDATE payment_refunds SET status = 'failed', failure_reason = 'approval_expired'
+        WHERE id = $1`,
+      [refund!.id],
+    );
+    const { data } = await listRefundFollowups(
+      s.world.context,
+      await financeOf(s),
+      { limit: 20 } as never,
+    );
+    expect(data.map((row) => row.id)).toContain(refund!.id);
+  });
+
+  it("refunds exactly what the provider left of a cancelled pass, never 1 more", async () => {
+    const s = await shop();
+    const h = await confirmed(s);
+    // The provider gave back PRICE - 50.000; the pass is cancelled.
+    expect(await providerRefund(s, h, PRICE - 50_000)).toBe("revoked");
+    const finance = await financeOf(s);
+    expect(
+      await failure(manualRefund(s, finance, h.intentId, 50_001)),
+    ).toMatchObject({ status: 409, code: "REFUND_WFC_PASS" });
+    await manualRefund(s, finance, h.intentId, 50_000);
+    expect(total(await refundsOf(s, h.linkId))).toBe(50_000);
+    expect(
+      await failure(manualRefund(s, finance, h.intentId, 1)),
+    ).toMatchObject({ status: 409, code: "REFUND_WFC_PASS" });
+  });
+
+  it("two requests at once never pass the rest", async () => {
+    const s = await shop();
+    const h = await confirmed(s);
+    await providerRefund(s, h, PRICE - 50_000);
+    const finance = await financeOf(s);
+    const results = await Promise.allSettled([
+      manualRefund(s, finance, h.intentId, 30_000),
+      manualRefund(s, finance, h.intentId, 30_000),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(total(await refundsOf(s, h.linkId))).toBe(30_000);
+  });
+
+  it("a pass whose rest is already filed by the system gets nothing more", async () => {
+    const s = await shop();
+    const h = await confirmed(s);
+    await cancelMyWfcClaim(
+      h.scope,
+      h.claimId,
+      new Date(h.startsAt.getTime() - 2 * WFC_MEMBER_REFUND_WINDOW_MS),
+    );
+    expect(
+      await failure(manualRefund(s, await financeOf(s), h.intentId, 1)),
+    ).toMatchObject({ status: 409, code: "REFUND_WFC_PASS" });
+    expect(total(await refundsOf(s, h.linkId))).toBe(PRICE);
   });
 });

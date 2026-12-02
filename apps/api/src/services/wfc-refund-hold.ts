@@ -2,10 +2,11 @@
 // refund guards (payment-admin.service.ts). Standalone (no service imports) so
 // the payment layer can read it without an import cycle.
 //
-// - A payment whose link funds a seat claim is a pass payment: staff never
-//   refund it by hand (`createRefund` refuses it, the refundable list hides
-//   it). Its money moves only through the WFC rules (wfc-refund.service.ts):
-//   a cancellation the rules refund, a late payment, or the provider itself.
+// - A payment whose link funds a seat claim is a pass payment. Its money moves
+//   through the WFC rules (wfc-refund.service.ts): a cancellation the rules
+//   refund, a late payment, or the provider itself. Finance refunds it by
+//   hand (`createRefund`, the refundable list) only once the claim is
+//   cancelled, and only what no refund covers yet (W3 review P2, CTO).
 // - A claim that holds or used its seat (confirmed, checked in, completed, no
 //   show) holds its money: paid less refunded. A cancelled claim holds
 //   nothing; its refund (when the rules give one) was filed by the system.
@@ -13,6 +14,7 @@
 //   only whole and only before its slot starts (credit untouched).
 import { sql } from "drizzle-orm";
 import type { Tx } from "./permission-resolver.ts";
+import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-foreign-sql.ts";
 
 /** Statuses in which a claim keeps the money it was paid. */
 const HOLDING_STATUSES = sql`('confirmed', 'checked_in', 'completed', 'no_show')`;
@@ -48,4 +50,43 @@ export async function wfcPassInUseOfIntent(
        AND c.status IN ${HOLDING_STATUSES}
   `);
   return BigInt(String(result.rows[0]?.held ?? "0"));
+}
+
+/**
+ * What staff may still refund by hand of the pass the intent pays: null when
+ * the intent pays no pass; 0 unless the claim is cancelled; else what the claim
+ * was paid less every refund of its link that is not failed (live or
+ * completed, ours) and less what the provider refunded on its own. Read under
+ * the intent row lock the refund writer holds.
+ */
+export async function wfcPassRefundRoom(
+  tx: Tx,
+  intent: { tenantId: string; paymentLinkId: string | null },
+): Promise<bigint | null> {
+  if (intent.paymentLinkId === null) return null;
+  const result = await tx.execute(sql`
+    SELECT c.status,
+           (c.paid_idr
+            - coalesce((SELECT sum(r.amount_idr)
+                          FROM payment_refunds r
+                          JOIN payment_intents ri
+                            ON ri.tenant_id = r.tenant_id AND ri.id = r.payment_intent_id
+                         WHERE r.tenant_id = c.tenant_id
+                           AND ri.payment_link_id = c.payment_link_id
+                           AND r.status <> 'failed'
+                           AND r.unallocated_fund_id IS NULL), 0)
+            - coalesce((SELECT sum(${providerRefundedForeignIdrSql(sql`pi.tenant_id`, sql`pi.id`)})
+                          FROM payment_intents pi
+                         WHERE pi.tenant_id = c.tenant_id
+                           AND pi.payment_link_id = c.payment_link_id), 0))::text AS room
+      FROM wfc_seat_reservations c
+     WHERE c.tenant_id = ${intent.tenantId}
+       AND c.payment_link_id = ${intent.paymentLinkId}::uuid
+     LIMIT 1
+  `);
+  const row = result.rows[0];
+  if (!row) return null;
+  if (row.status !== "cancelled") return 0n;
+  const room = BigInt(String(row.room));
+  return room > 0n ? room : 0n;
 }
