@@ -649,6 +649,34 @@ describe("legend-nu06m held-issues cost", () => {
     expect(listAfter * 10).toBeLessThan(listBefore);
   }, 300_000);
 
+  it("HC-4 the order_issue_charges branch of the held statement probes the (tenant_id, order_id) index", async () => {
+    // legend-orvzn: as the app role, RLS on, through `withTenant`.
+    type PlanNode = {
+      "Node Type": string;
+      "Relation Name"?: string;
+      "Index Name"?: string;
+      Plans?: PlanNode[];
+    };
+    const flatten = (node: PlanNode): PlanNode[] => [
+      node,
+      ...(node.Plans ?? []).flatMap(flatten),
+    ];
+    const rows = await withTenant(db, tenantScope(tenantId()), async (tx) =>
+      (
+        await tx.execute(
+          sql`EXPLAIN (FORMAT JSON) ${heldIssuesQuery(tenantId(), { limit: 200 })}`,
+        )
+      ).rows.map((row) => row["QUERY PLAN"] as { Plan: PlanNode }[]),
+    );
+    const nodes = flatten(rows[0]![0]!.Plan).filter(
+      (node) => node["Relation Name"] === "order_issue_charges",
+    );
+    expect(nodes.length).toBeGreaterThan(0);
+    expect(nodes.map((node) => node["Index Name"])).toContain(
+      "order_issue_charges_order_idx",
+    );
+  });
+
   it("HC-3 the real reader maps the same rows", async () => {
     const context = tenantScope(tenantId());
     const rows = await withTenant(db, context, (tx) =>
