@@ -356,6 +356,23 @@ async function lockChain(tx: Tx, chainId: string): Promise<void> {
     .for("update");
 }
 
+/**
+ * The time every deadline or validity check after a lock is judged and stamped
+ * with: the later of the caller's clocks (read before queueing on the lock),
+ * the app clock and the database clock read now. Fail safe: no clock is ever
+ * skipped, so a late or skewed clock can only expire or refuse, never approve.
+ */
+async function timeAfterLock(tx: Tx, ...floors: Date[]): Promise<Date> {
+  const dbAt = await readDbClock(tx);
+  return new Date(
+    Math.max(
+      Date.now(),
+      dbAt.getTime(),
+      ...floors.map((floor) => floor.getTime()),
+    ),
+  );
+}
+
 async function chainRows(tx: Tx, chainId: string): Promise<Row[]> {
   return tx
     .select()
@@ -816,7 +833,7 @@ export async function resolveApprovalChainOutcome(
   await lockChain(tx, input.chainId);
   // The caller's clock was read before waiting on the lock: never judge the
   // deadline or stamp the transition with a time earlier than the lock grant.
-  const at = new Date(Math.max(input.now.getTime(), Date.now()));
+  const at = await timeAfterLock(tx, input.now);
   const rows = await chainRows(tx, input.chainId);
   if (rows[0]?.sourceModule !== input.sourceModule) throw notFound();
   const open = rows.find((row) => row.status === "pending");
@@ -873,9 +890,7 @@ export async function cancelApprovalRequest(
 ): Promise<ApprovalOutcome> {
   await lockChain(tx, input.chainId);
   // Time after the lock grant, not the clock read before waiting on it.
-  const at = new Date(
-    Math.max((input.now ?? new Date()).getTime(), Date.now()),
-  );
+  const at = await timeAfterLock(tx, input.now ?? new Date());
   const rows = await chainRows(tx, input.chainId);
   if (rows[0]?.sourceModule !== input.sourceModule) throw notFound();
   const open = rows.find((row) => row.status === "pending");
@@ -1512,16 +1527,13 @@ export async function decideApprovalRequest(
 
     // legend-ijy8u, 1151: the call may have queued behind the refund
     // scope, chain and role-assignment locks, so every time-based check below
-    // uses a clock read after the LAST lock. Fail safe: the later of the
+    // uses a clock read after the LAST lock (timeAfterLock): the later of the
     // caller's options.now, a refund fact time taken before the lock, the app
     // clock and the database clock wins; neither server clock is ever skipped,
     // even when the caller passes an older options.now. The DB clock stamps
     // assignment validity; request deadlines are written with the app clock
     // (approvalDeadlineAt), so both are compared.
-    const dbAt = await readDbClock(tx);
-    const checkAt = new Date(
-      Math.max(now.getTime(), decisionAt.getTime(), Date.now(), dbAt.getTime()),
-    );
+    const checkAt = await timeAfterLock(tx, now, decisionAt);
     // The decision is stored at the time it was judged.
     decisionAt = checkAt;
 
