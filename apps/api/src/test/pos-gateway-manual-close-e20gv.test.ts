@@ -1036,3 +1036,47 @@ describe("legend-e20gv provider already refunded (K1)", () => {
     expect(rows[0]?.status).toBe("proposed");
   });
 });
+
+describe("legend-e20gv closes and people's refunds on one intent (K2)", () => {
+  it("a person's refund covers the next POS refund, not the one already closed by hand: never more than the intent paid", async () => {
+    const sale = await qrisSale(200_000);
+    const refundIds: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const refund = await posRefund(sale, await refundInput(sale, 100_000));
+      refundIds.push(refund.id);
+    }
+    for (const row of await refundRows(sale.intentId))
+      await setRefundStatus(row.id, "failed");
+    const [first, second] = refundIds as [string, string];
+    expect(await owedOf(first)).toEqual([
+      expect.objectContaining({ owedIdr: 100_000 }),
+    ]);
+    expect(await owedOf(second)).toEqual([
+      expect.objectContaining({ owedIdr: 100_000 }),
+    ]);
+
+    const closeId = (
+      (await propose(staff.client, first, sale.intentId, 100_000)).body
+        .data as Close
+    ).id;
+    expect((await approve(finance, closeId)).status).toBe(200);
+    expect(await owedOf(first)).toEqual([]);
+
+    // A person pays 100k of the intent after both POS refunds: it is for B.
+    await handRefund(sale.intentId, 100_000, "pending");
+    expect(await owedOf(first)).toEqual([]);
+    expect(await owedOf(second)).toEqual([]);
+
+    // Out in total: the close (100k) plus the person's refund (100k), not more.
+    const { rows } = await owner.query<{ out: string }>(
+      `SELECT (
+         (SELECT coalesce(sum(amount_idr), 0) FROM pos_gateway_manual_closes
+           WHERE tenant_id = $1 AND payment_intent_id = $2 AND status = 'approved')
+         + (SELECT coalesce(sum(amount_idr), 0) FROM payment_refunds
+             WHERE tenant_id = $1 AND payment_intent_id = $2 AND status <> 'failed')
+       )::text AS out`,
+      [seededTenantId, sale.intentId],
+    );
+    expect(Number(rows[0]!.out)).toBeLessThanOrEqual(200_000);
+  });
+});

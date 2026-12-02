@@ -202,12 +202,15 @@ async function coveredByPeople(
     const wanted = (await wantedOf(tx, refund)).byIntent.get(intentId) ?? 0;
     if (wanted <= 0) continue;
     const own = await ownOwed(tx, refund, intentId, wanted);
-    if (own && own.owedIdr > 0)
-      pending.push({
-        id: refund.id,
-        createdAt: BigInt(micros),
-        owed: own.owedIdr,
-      });
+    if (!own) continue;
+    // What an approved manual close took is already paid back by hand: a
+    // person's refund must not be spent on it, only on what is still owed.
+    const owed = Math.max(
+      0,
+      own.owedIdr - ((await approvedClosesOf(tx, refund)).get(intentId) ?? 0),
+    );
+    if (owed > 0)
+      pending.push({ id: refund.id, createdAt: BigInt(micros), owed });
   }
   const closers = await tx.execute(sql`
     SELECT amount_idr::text AS amount,
@@ -294,10 +297,10 @@ async function itemsOf(
     if (!own || own.owedIdr <= 0) continue;
     const covered =
       (await coveredByPeople(tx, row, intentId, cache)).get(row.id) ?? 0;
-    const owed =
-      own.owedIdr -
-      Math.min(own.owedIdr, covered) -
-      (closed.get(intentId) ?? 0);
+    // What is closed by hand comes off first; a person's refund covers only
+    // the rest (it was spent on that rest in `coveredByPeople`).
+    const open = Math.max(0, own.owedIdr - (closed.get(intentId) ?? 0));
+    const owed = open - Math.min(open, covered);
     if (owed <= 0) continue;
     items.push(
       contract.posGatewayRefundFollowupViewSchema.parse({
