@@ -38,8 +38,9 @@
 //  5. [lock-guards] a lock refuses what is not what was approved: a result row
 //     missing, run totals that differ from the stored results, a stored tax
 //     that no longer equals the recomputed one (all 409
-//     PAYROLL_RUN_RESULT_STALE), and reimbursements/service charge in the
-//     totals (409 PAYROLL_RUN_LOCK_UNSUPPORTED). Loans are supported since
+//     PAYROLL_RUN_RESULT_STALE), reimbursements in the totals (409
+//     PAYROLL_RUN_LOCK_UNSUPPORTED) and service charge no slip backs (409
+//     PAYROLL_RUN_RESULT_STALE, legend-uqa8l). Loans are supported since
 //     legend-8tfvr (docs/briefs/955-loan-design.md): kasbon totals that no
 //     deduction row backs are 409 PAYROLL_RUN_RESULT_STALE; the happy path is
 //     in payroll-run-loans.test.ts.
@@ -1140,11 +1141,13 @@ describe("[lock-guards] the lock refuses a run that is not what was approved", (
   }, 90_000);
 
   it.each([
-    ["reimbursementIdr", 75_000],
-    ["serviceChargeIdr", 25_000],
+    ["reimbursementIdr", 75_000, "PAYROLL_RUN_LOCK_UNSUPPORTED"],
+    // legend-uqa8l: service charge is supported; a total no slip line backs is
+    // stale like any other tampered total.
+    ["serviceChargeIdr", 25_000, "PAYROLL_RUN_RESULT_STALE"],
   ])(
-    "[lock-unsupported] approved totals with %s > 0: 409 PAYROLL_RUN_LOCK_UNSUPPORTED, nothing persisted",
-    async (field, amount) => {
+    "[lock-unsupported] approved totals with %s > 0: 409 %s, nothing persisted",
+    async (field, amount, code) => {
       const world = await makeWorld();
       await makeEmployee(world);
       const { runId } = await approvedRun(world, NOV(THR_PAY));
@@ -1153,7 +1156,7 @@ describe("[lock-guards] the lock refuses a run that is not what was approved", (
       const refused = await failureOf(lockRun(runId));
       expect(refused, `${field} > 0 must be refused`).not.toBeNull();
       expect(refused!.status).toBe(409);
-      expect(refused!.code).toBe("PAYROLL_RUN_LOCK_UNSUPPORTED");
+      expect(refused!.code).toBe(code);
       expect(await runStatus(runId)).toBe("approved");
       expect(await payslipCount(runId)).toBe(0);
       expect(await snapshotCount(runId)).toBe(0);

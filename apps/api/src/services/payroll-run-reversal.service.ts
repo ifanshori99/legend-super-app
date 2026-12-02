@@ -11,8 +11,10 @@
 // same tax month was computed on this run (`payroll_run_month_priors`, written
 // at lock): reverse the later run first. The database trigger
 // `payroll_runs_reversal_dependency_trg` enforces the same rule. Runs whose
-// side effects the lock step does not perform (reimbursements, service charge,
-// rapel) are not reversed here either: refusing never pays anyone more.
+// side effects the lock step does not perform (reimbursements, rapel) are not
+// reversed here either: refusing never pays anyone more. Service charge needs
+// no refusal since legend-uqa8l: the pools the run holds go back to `approved`
+// with no run in the same transaction (`restoreServiceChargePoolsOfRun`, once).
 // Loans: the lock step lowers each loan by its recorded deduction
 // (`payroll_loan_deductions`, legend-xo0xx, legend-8tfvr), so an approved
 // reversal restores each loan's outstanding balance by exactly the recorded
@@ -147,10 +149,7 @@ async function lockRunRow(
  */
 function hasUnsupportedTotals(run: PayrollRun): boolean {
   const totals = run.totals;
-  return (
-    totals !== null &&
-    (totals.reimbursementIdr > 0 || totals.serviceChargeIdr > 0)
-  );
+  return totals !== null && totals.reimbursementIdr > 0;
 }
 
 async function assertNoRapelSideEffects(

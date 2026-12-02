@@ -120,7 +120,10 @@ import {
   lockRapelInputsForRun,
 } from "./payroll-run-rapel-lock.ts";
 import { assertNoOverlappingRegularPayslips } from "./payroll-run-overlap.ts";
-import { assertNoDistributedServiceChargePool } from "./payroll-run-service-charge.ts";
+import {
+  assertServiceChargeLinesMatchPools,
+  loadRunServiceChargeShares,
+} from "./payroll-run-service-charge.ts";
 import { loadTaxYearPtkpStatuses } from "./payroll-ptkp-tax-year.ts";
 import {
   applyLockLoanDeductions,
@@ -437,8 +440,6 @@ export async function lockPayrollRunInTransaction(
   assertRunUnchanged(row, month);
 
   const run = toRun(row);
-  // legend-tz9hb: a distributed service charge pool is not in the slips yet.
-  await assertNoDistributedServiceChargePool(tx, context, runId);
   const at = isoDateTimeSchema.parse(now.toISOString());
   // Throws PAYROLL_RUN_INVALID_TRANSITION unless `approved`, and
   // PAYROLL_RUN_NOT_APPROVED without two distinct approvers, totals, snapshot.
@@ -446,9 +447,10 @@ export async function lockPayrollRunInTransaction(
   const totals = payrollRunTotalsSchema.parse(run.totals);
   const configSnapshot = payrollConfigSnapshotSchema.parse(run.configSnapshot);
 
-  // Side effects this step does not perform: refuse, never pay more.
-  if (totals.reimbursementIdr > 0 || totals.serviceChargeIdr > 0)
-    throw lockUnsupported();
+  // Side effects this step does not perform: refuse, never pay more. Service
+  // charge needs none (legend-uqa8l): the pool stays `distributed` on this
+  // run, and its share is checked against the stored slips below.
+  if (totals.reimbursementIdr > 0) throw lockUnsupported();
   // A run the rapel finalizer already wrote slips for cannot lock again.
   const [finalized] = await tx
     .select({ payslipId: payrollRapelFinalizations.payslipId })
@@ -482,6 +484,15 @@ export async function lockPayrollRunInTransaction(
     !isDeepStrictEqual(sumPayrollRunTotals(calculations), totals)
   )
     throw resultStale();
+  // legend-uqa8l: the slips carry exactly the shares of the pools this run
+  // holds now (the run row lock keeps a pool from moving meanwhile).
+  assertServiceChargeLinesMatchPools(
+    await loadRunServiceChargeShares(tx, context, runId),
+    plan.map((entry) => ({
+      employeeId: entry.employeeId,
+      lines: entry.calculation.lines,
+    })),
+  );
 
   // Nobody is paid twice for the same days: under the month and entity locks,
   // before any write (bead legend-1213).

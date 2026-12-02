@@ -133,7 +133,10 @@ import {
   type PayrollRunTaxEmployee,
 } from "./payroll-run-pph21.service.ts";
 import { assertNoOverlappingRegularPayslips } from "./payroll-run-overlap.ts";
-import { assertNoDistributedServiceChargePool } from "./payroll-run-service-charge.ts";
+import {
+  loadRunServiceChargeShares,
+  serviceChargeLine,
+} from "./payroll-run-service-charge.ts";
 import { loadTaxYearPtkpStatuses } from "./payroll-ptkp-tax-year.ts";
 import {
   assertRunUnchanged,
@@ -599,7 +602,6 @@ export async function simulatePayrollRunInTransaction(
       "PAYROLL_RUN_INVALID_TRANSITION",
       "Payroll ini tidak bisa disimulasikan pada status sekarang.",
     );
-  await assertNoDistributedServiceChargePool(tx, context, runId);
   if (run.runType === "off_cycle") throw simulateUnsupported();
   const isThr = run.runType === "thr";
 
@@ -670,8 +672,12 @@ export async function simulatePayrollRunInTransaction(
     });
   // OPEN: lines without a tenant component (LEMBUR, RAPEL) are taxed under
   // the gross scheme (the employee bears the tax; never pays an allowance).
+  // A pool share is always gross scheme (legend-uqa8l): the employee bears the
+  // PPh 21, the outlet pays no tax allowance, whatever the tenant component says.
   const taxSchemeOf = (line: PayslipLine): TaxScheme =>
-    components.get(line.componentCode)?.taxScheme ?? "gross";
+    line.category === "service_charge"
+      ? "gross"
+      : (components.get(line.componentCode)?.taxScheme ?? "gross");
 
   const programmes: readonly BpjsTableType[] = isThr ? [] : policyProgrammes;
   const tableTypes: StatutoryTableType[] = [
@@ -772,6 +778,18 @@ export async function simulatePayrollRunInTransaction(
   );
 
   const allocations = await loadRunRapelAllocations(tx, context, runId);
+  // Service charge pools handed to this run (legend-uqa8l): each share becomes
+  // a taxable earning line of its employee's slip.
+  const serviceChargeShares = await loadRunServiceChargeShares(
+    tx,
+    context,
+    runId,
+  );
+  const serviceChargeComponent = [...components.values()].find(
+    (c) => c.category === "service_charge" && c.isActive,
+  );
+  const sharesOf = (employeeId: string) =>
+    serviceChargeShares.filter((share) => share.employeeId === employeeId);
   // A rapel allocated to someone left out would stay unpaid: name them.
   for (const excluded of excludedFormerEmployees)
     if (allocations.has(excluded.employeeId))
@@ -815,10 +833,28 @@ export async function simulatePayrollRunInTransaction(
     // component of that category would have no loan behind it.
     if (gross.lines.some((l) => l.category === "loan_installment"))
       throw simulateUnsupported();
-    const earnings = gross.lines.filter((l) => l.kind === "earning");
+    // Same for service charge (legend-uqa8l): only a pool share may be a
+    // service charge line. A component of that category on the employee would
+    // pay beside the pool share, so the run is refused instead.
+    if (gross.lines.some((l) => l.category === "service_charge"))
+      throw simulateUnsupported();
+    const shareLines = sharesOf(member.id).map((share) =>
+      serviceChargeLine(share, serviceChargeComponent),
+    );
+    const earnings = [
+      ...gross.lines.filter((l) => l.kind === "earning"),
+      ...shareLines,
+    ];
+    const netIdr = sumIdr([
+      gross.netIdr,
+      ...shareLines.map((l) => l.amountIdr),
+    ]);
+    // A pool share is never a BPJS (or THR) base, whatever the tenant
+    // component says (CTO decision, legend-uqa8l: the rule that pays less).
     const sumFlag = (flag: "bpjsBase" | "thrBase") =>
       sumIdr(
         earnings
+          .filter((l) => l.category !== "service_charge")
           .filter((l) => components.get(l.componentCode)?.[flag] === true)
           .map((l) => l.amountIdr),
       );
@@ -826,7 +862,7 @@ export async function simulatePayrollRunInTransaction(
       payslipId,
       earnings,
       deductions: gross.lines.filter((l) => l.kind === "deduction"),
-      netIdr: gross.netIdr,
+      netIdr,
       rapelAllocationRevision: gross.rapelAllocationRevision ?? null,
     });
     statutoryEmployees.push({
@@ -835,7 +871,7 @@ export async function simulatePayrollRunInTransaction(
       bpjsWageBaseIdr: sumFlag("bpjsBase"),
       // OPEN: one month of THR wage = the thrBase lines of this run's period.
       thrWageIdr: sumFlag("thrBase"),
-      payableWageIdr: gross.netIdr,
+      payableWageIdr: netIdr,
       jkkRiskClass: jkkRiskClassSchema.parse(policyRow.jkkRiskClass),
       bpjsProgrammes: programmes,
     });
@@ -864,6 +900,16 @@ export async function simulatePayrollRunInTransaction(
   const inPopulation = new Set(population.map((m) => m.id));
   for (const employeeId of allocations.keys())
     if (!inPopulation.has(employeeId)) throw simulateUnsupported();
+  // Same for a service charge share: never dropped silently (the pool would
+  // be marked paid while someone's share is not), never paid on a THR run.
+  if (serviceChargeShares.length > 0 && isThr) throw simulateUnsupported();
+  for (const share of serviceChargeShares)
+    if (!inPopulation.has(share.employeeId))
+      throw new HttpError(
+        409,
+        "PAYROLL_SERVICE_CHARGE_EMPLOYEE_EXCLUDED",
+        "Pool service charge di payroll ini memuat bagian karyawan yang tidak ikut payroll. Lepas pool dari payroll ini atau perbaiki data karyawan, lalu simulasikan ulang.",
+      );
   if (population.length === 0)
     throw excludedFormerEmployees.length > 0
       ? new HttpError(
@@ -1186,9 +1232,9 @@ export async function simulatePayrollRunInTransaction(
   }
 
   const totals = sumPayrollRunTotals(results.map((r) => r.stored.calculation));
-  // Side effects simulate does not compose: refuse, never pay more.
-  if (totals.reimbursementIdr > 0 || totals.serviceChargeIdr > 0)
-    throw simulateUnsupported();
+  // Side effects simulate does not compose: refuse, never pay more. Service
+  // charge is composed above (legend-uqa8l).
+  if (totals.reimbursementIdr > 0) throw simulateUnsupported();
 
   const at = isoDateTimeSchema.parse(now.toISOString());
   const snapshot = payrollConfigSnapshotSchema.safeParse({
