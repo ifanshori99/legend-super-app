@@ -25,7 +25,7 @@
 //   acceptable for the credit call (applied or a clean domain refusal): the
 //   test guards the lock order and the money invariant, not who wins.
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   idr,
   outletIdSchema,
@@ -42,6 +42,7 @@ import {
   type PosReceiptPort,
 } from "../services/pos-order-ports.ts";
 import { setQrOrderDepositCreditLookup } from "../services/qr-order-ports.ts";
+import { sessionDepositCredit } from "../services/reservation-deposit-credit.ts";
 import { createPosOverride } from "../services/staff-override.service.ts";
 import { qrOrderSettlementLookup } from "../services/qr-order.service.ts";
 import { applyReservationCustomerCredit } from "../services/reservation-deposit-remainder.ts";
@@ -956,4 +957,60 @@ describe("QRIS hold: credit apply and a DP return on one session never deadlock 
       "the customer's credit is never created out of thin air",
     ).toBeLessThanOrEqual(SOURCE_CREDIT_IDR);
   }, 600_000);
+});
+
+// ------------------------------------- credit reprices the submitted bill now
+
+describe("customer credit lowers the submitted bill at once (legend-ei9ot)", () => {
+  // Production wires the reservation credit into the bill lookup (app.ts); the
+  // hold fixture leaves it off. Wire it for these tests, after bills exist.
+  const wireProductionCredit = () =>
+    setQrOrderDepositCreditLookup(sessionDepositCredit);
+  afterEach(() => setQrOrderDepositCreditLookup(null));
+
+  it("CREDIT-REPRICE-01 credit applied to a submitted bill with no QR: the deposit is set now and the QR asks total minus credit", async () => {
+    const bill = await creditedBill();
+    expect(await depositOfBill(bill.order.id)).toBe(0);
+
+    wireProductionCredit();
+    await applyCredit(bill.profileId, bill.sessionId);
+
+    expect(await creditSpent(bill.sessionId)).toBe(CREDIT_IDR);
+    expect(
+      await depositOfBill(bill.order.id),
+      "the bill shows the credit without any other edit",
+    ).toBe(CREDIT_IDR);
+
+    const qr = await issueQris(fx, bill.order.id);
+    expect(qr.amountIdr).toBe(BILL_IDR - CREDIT_IDR);
+    await payNotice(fx, qr.intentId, qr.amountIdr);
+    expect(
+      await capturedIdr(fx, bill.order.id),
+      "tender + credit == total: nobody pays twice, the outlet gets the bill",
+    ).toBe(BILL_IDR - CREDIT_IDR);
+    expect(await refundsOfIntent(fx, qr.intentId)).toEqual([]);
+  });
+
+  it("CREDIT-REPRICE-02 two bills on the session: the credit is spread once, never above the credit spent", async () => {
+    const first = await creditedBill();
+    const second = await secondBill(first.sessionId, first.profileId);
+
+    wireProductionCredit();
+    await applyCredit(first.profileId, first.sessionId, 40_000);
+
+    const deposits =
+      (await depositOfBill(first.order.id)) + (await depositOfBill(second.id));
+    expect(deposits).toBe(40_000);
+    expect(await depositOfBill(first.order.id)).toBeLessThanOrEqual(BILL_IDR);
+    expect(await depositOfBill(second.id)).toBeLessThanOrEqual(BILL_IDR);
+  });
+
+  it("CREDIT-REPRICE-03 a refused apply leaves the bill deposit untouched", async () => {
+    const bill = await creditedBill();
+    await expect(
+      applyCredit(bill.profileId, bill.sessionId, SOURCE_CREDIT_IDR + 1),
+    ).rejects.toMatchObject({ code: "CUSTOMER_CREDIT_NOT_AVAILABLE" });
+    expect(await depositOfBill(bill.order.id)).toBe(0);
+    expect(await creditSpent(bill.sessionId)).toBe(0);
+  });
 });
