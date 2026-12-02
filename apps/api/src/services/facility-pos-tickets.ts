@@ -548,6 +548,68 @@ export async function refundPosTicketsOfRefundedLines(
 }
 
 /**
+ * legend-zt3hm: the ticket lines of the order taken back by an earlier
+ * refund (not `excluding`, the lines of the refund in hand). Read under the
+ * order lock.
+ */
+export async function refundedTicketItemIdsOfOrder(
+  tx: Tx,
+  tenantId: TenantId,
+  orderId: string,
+  excluding: readonly string[],
+): Promise<string[]> {
+  const rows = await tx
+    .select({ orderItemId: facilityTicketPosLines.orderItemId })
+    .from(facilityTicketPosLines)
+    .where(
+      and(
+        eq(facilityTicketPosLines.tenantId, tenantId),
+        eq(facilityTicketPosLines.orderId, orderId),
+        eq(facilityTicketPosLines.status, "refunded"),
+      ),
+    );
+  return rows
+    .map((row) => row.orderItemId)
+    .filter((itemId) => !excluding.includes(itemId));
+}
+
+/**
+ * legend-zt3hm: the money the provider already returned (`providerOutIdr`)
+ * closes the returned ticket lines first, but only what earlier ticket
+ * refunds did not already use: `priorTicketRoomIdr` is what those earlier
+ * lines still held (nothing paid back in cash) when taken back, so their
+ * share of the provider money is spent. Never negative.
+ */
+export function providerCutLeftIdr(input: {
+  providerOutIdr: number;
+  priorTicketRoomIdr: number;
+}): number {
+  return Math.max(
+    0,
+    input.providerOutIdr - Math.max(0, input.priorTicketRoomIdr),
+  );
+}
+
+/**
+ * legend-zt3hm: what a refund that takes the ticket lines back must pay at
+ * least. `ticketLinesIdr` is what the lines still hold net of the provider
+ * cut; the cash room (`roomIdr`) plus the deposit share that the refund of
+ * that value returns (never the whole deposit left, it comes back in
+ * proportion) bound it, so the ticket can always be taken back by asking
+ * its value.
+ */
+export function ticketRefundRoomIdr(input: {
+  ticketLinesIdr: number;
+  roomIdr: number;
+  depositShareIdr: number;
+}): number {
+  return Math.min(
+    Math.max(0, input.ticketLinesIdr),
+    Math.max(0, input.roomIdr) + Math.max(0, input.depositShareIdr),
+  );
+}
+
+/**
  * Amount rule of a refund on a bill with an issued ticket (F6a). `ticketRoomIdr`
  * is what the returned ticket lines still hold, `namedRoomIdr` what all named
  * lines still hold. Less than the ticket's value would take the ticket for

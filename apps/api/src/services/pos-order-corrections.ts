@@ -100,9 +100,13 @@ import {
 import { requestPosRefundGatewayPart } from "./pos-refund-gateway.ts";
 import {
   assertPosTicketRefundAmount,
+  providerCutLeftIdr,
+  refundedTicketItemIdsOfOrder,
   refundPosTicketsOfRefundedLines,
+  ticketRefundRoomIdr,
 } from "./facility-pos-tickets.ts";
 import {
+  depositShareOfRefundIdr,
   depositRefundedByPosRefund,
   depositRefundedOfOrder,
   depositRefundFactTime,
@@ -1386,17 +1390,13 @@ export async function refundPosOrder(
         const paidIn = paid + Number(order.depositAppliedIdr);
         if (input.amountIdr > paidIn - refunded - depositRefunded)
           throw new PosError("REFUND_EXCEEDS_PAID");
-        depositRefundIdr = Math.min(
-          Math.max(0, Number(order.depositAppliedIdr) - depositRefunded),
-          Math.max(
-            0,
-            Number(
-              (BigInt(posRefunded + depositRefunded + input.amountIdr) *
-                BigInt(order.depositAppliedIdr)) /
-                BigInt(paidIn),
-            ) - depositRefunded,
-          ),
-        );
+        depositRefundIdr = depositShareOfRefundIdr({
+          amountIdr: input.amountIdr,
+          posRefundedIdr: posRefunded,
+          depositRefundedIdr: depositRefunded,
+          depositAppliedIdr: Number(order.depositAppliedIdr),
+          paidInIdr: paidIn,
+        });
         payout = input.amountIdr - depositRefundIdr;
         if (payout === 0) goodsReturnOnly = true;
       }
@@ -1408,9 +1408,44 @@ export async function refundPosOrder(
       // way when the refund returns a ticket line, so the ticket can still be
       // taken back for what is left (nothing left: a Rp0 return of the ticket).
       const ticketReturned = tickets.refundedItemIds.length > 0;
+      // legend-zt3hm: the provider money closes the returned ticket lines
+      // first, but only what earlier ticket refunds of this bill did not use:
+      // a ticket taken back before held its share of it (no cash paid), so
+      // the next ticket is not closed with the same money again.
+      let providerCutIdr = 0;
+      if (ticketReturned && providerOutIdr > 0) {
+        const priorTicketIds = await refundedTicketItemIdsOfOrder(
+          tx,
+          context.tenant.tenantId,
+          order.id,
+          tickets.refundedItemIds,
+        );
+        const priorDepositOfRefund = await depositRefundedByPosRefund(
+          tx,
+          context,
+          order.id,
+        );
+        providerCutIdr = providerCutLeftIdr({
+          providerOutIdr,
+          priorTicketRoomIdr:
+            priorTicketIds.length === 0
+              ? 0
+              : lineRoomIdr(
+                  order,
+                  allItems,
+                  refunds.map((row) => ({
+                    ...row,
+                    amountIdr:
+                      row.amountIdr + (priorDepositOfRefund.get(row.id) ?? 0),
+                  })),
+                  given,
+                  priorTicketIds.map((itemId) => ({ itemId })),
+                ),
+        });
+      }
       if (
         !promoApplication &&
-        (recoveryGivenIdr > 0 || (providerOutIdr > 0 && ticketReturned)) &&
+        (recoveryGivenIdr > 0 || (providerCutIdr > 0 && ticketReturned)) &&
         payout + depositRefundIdr > 0
       ) {
         const askedIdr = payout + depositRefundIdr;
@@ -1439,10 +1474,10 @@ export async function refundPosOrder(
           // decision, 2 Dec): what the named lines still hold is net of it, so
           // a mixed bill never pays the food's cash for a ticket whose money
           // already left.
-          if (ticketReturned && providerOutIdr > 0)
+          if (ticketReturned && providerCutIdr > 0)
             payout = Math.min(
               payout,
-              Math.max(0, lineRoom - providerOutIdr - depositRefundIdr),
+              Math.max(0, lineRoom - providerCutIdr - depositRefundIdr),
             );
         }
         capCutIdr = askedIdr - payout - depositRefundIdr;
@@ -1499,19 +1534,43 @@ export async function refundPosOrder(
             given,
             itemIds.map((itemId) => ({ itemId })),
           );
-        // Provider money closes the returned ticket line first.
-        const providerCutIdr = ticketReturned ? providerOutIdr : 0;
+        // Provider money closes the returned ticket line first (what earlier
+        // ticket refunds did not use: `providerCutIdr`).
+        const ticketLinesIdr = Math.max(
+          0,
+          roomOfLines(tickets.refundedItemIds) - providerCutIdr,
+        );
+        // legend-zt3hm: the deposit comes back in proportion to the refund
+        // (not the whole deposit left), so the ticket stays refundable by
+        // asking its value.
+        const paidInIdr = paid + Number(order.depositAppliedIdr);
+        const depositLeftIdr = Math.max(
+          0,
+          Number(order.depositAppliedIdr) - depositRefunded,
+        );
         assertPosTicketRefundAmount({
           returnIdr: totalReturnIdr,
           // Money that already went back through the provider (or as a voucher
           // or recovery refund) is gone: the ticket is then paid back only what
           // is really left (cash room plus the deposit still to return), so a
           // ticket whose money already left can still be taken back.
-          ticketRoomIdr: Math.min(
-            Math.max(0, roomOfLines(tickets.refundedItemIds) - providerCutIdr),
-            roomIdr +
-              Math.max(0, Number(order.depositAppliedIdr) - depositRefunded),
-          ),
+          ticketRoomIdr: ticketRefundRoomIdr({
+            ticketLinesIdr,
+            roomIdr,
+            depositShareIdr:
+              promoApplication || depositLeftIdr === 0
+                ? depositLeftIdr
+                : Math.min(
+                    ticketLinesIdr,
+                    depositShareOfRefundIdr({
+                      amountIdr: ticketLinesIdr,
+                      posRefundedIdr: posRefunded,
+                      depositRefundedIdr: depositRefunded,
+                      depositAppliedIdr: Number(order.depositAppliedIdr),
+                      paidInIdr,
+                    }),
+                  ),
+          }),
           namedRoomIdr: Math.max(
             0,
             roomOfLines([...refundedNow.keys()]) - providerCutIdr,
