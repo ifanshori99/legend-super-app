@@ -175,7 +175,7 @@ async function runRecon() {
 const itemOf = async (itemId: string) =>
   (
     await W.rowsOf(
-      `SELECT status FROM payroll_disbursement_items WHERE tenant_id = $1 AND id = $2`,
+      `SELECT status, resolution_evidence_key FROM payroll_disbursement_items WHERE tenant_id = $1 AND id = $2`,
       [W.tenantId, itemId],
     )
   )[0]!;
@@ -598,7 +598,9 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
     // Control for the standing-proposal choice: the recon must not pick the
     // withdrawn proposal just because it matches the (forged) item row.
     const w = await exportedBatch();
-    const evidenceA = uploadEvidence(w.batchId);
+    // A's proof has a file name of its own, so B's default proof key differs
+    // from the one the owner copies back (legend-5p09a).
+    const evidenceA = uploadEvidence(w.batchId, "bukti-usulan-a.pdf");
     await W.resolve(w.batchId, [w.itemId], "failed", APP, evidenceA);
     await W.inTx((tx) =>
       withdrawResolutionProposal(tx, actorOf(APP), w.batchId, {
@@ -606,6 +608,10 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
       }),
     );
     await W.resolve(w.batchId, [w.itemId], "failed", APP3);
+    expect(
+      (await itemOf(w.itemId)).resolution_evidence_key,
+      "premise: B's proof key is not A's",
+    ).not.toBe(evidenceA);
     await tamper(async (c) => {
       const moved = await c.query(
         `UPDATE payroll_disbursement_items
@@ -619,6 +625,53 @@ describe("990 D recon: resolve-only and bank_confirm-only batches are checked", 
     expect((await itemOf(w.itemId)).status, "premise: failed").toBe("failed");
     await runRecon();
     await expectFlagged(w.itemId, "approve over a withdrawn proposal", {
+      reason: "attestation_count",
+    });
+  });
+
+  it("[legend-5p09a-withdrawn-revived] A proposes and withdraws, nobody proposes again, the owner writes A's proposal back on the item: flagged attestation_count (the approve is held by the recon)", async () => {
+    const w = await exportedBatch();
+    const evidenceA = uploadEvidence(w.batchId, "bukti-usulan-a.pdf");
+    await W.resolve(w.batchId, [w.itemId], "failed", APP, evidenceA);
+    await W.inTx((tx) =>
+      withdrawResolutionProposal(tx, actorOf(APP), w.batchId, {
+        itemIds: [w.itemId],
+      }),
+    );
+    await runRecon();
+    await expectNotFlagged(w.itemId, "withdrawn, nothing brought back");
+    await tamper(async (c) => {
+      const moved = await c.query(
+        `UPDATE payroll_disbursement_items
+            SET resolved_by = $3, resolution_outcome = 'failed',
+                resolution_evidence_key = $4, resolution_note = 'dihidupkan'
+          WHERE tenant_id = $1 AND id = $2`,
+        [W.tenantId, w.itemId, APP, evidenceA],
+      );
+      expect(moved.rowCount, "premise: A's proposal written back").toBe(1);
+    });
+    await runRecon();
+    await expectFlagged(w.itemId, "revived proposal", {
+      reason: "attestation_count",
+    });
+    // The recon hold (PAYOUT-62) refuses the approve; the item then stays
+    // flagged on the next night run.
+    // The driver wraps the database error: the code is on its cause.
+    const refused = await W.resolve(
+      w.batchId,
+      [w.itemId],
+      "failed",
+      APP3,
+      evidenceA,
+    ).then(
+      () => null,
+      (error: unknown) => error as { cause?: { message?: string } },
+    );
+    expect(refused?.cause?.message ?? "", "approve refused").toMatch(
+      /PAYOUT-62/,
+    );
+    await runRecon();
+    await expectFlagged(w.itemId, "revived proposal after a refused approve", {
       reason: "attestation_count",
     });
   });
