@@ -609,6 +609,8 @@ async function payFromShift(
       and(
         eq(cashMovements.tenantId, tenantId),
         eq(cashMovements.idempotencyKey, closeKey),
+        // Literal predicate so the partial index applies (same result).
+        sql`${cashMovements.idempotencyKey} LIKE 'pos-gateway-close:%'`,
       ),
     )
     .limit(1);
