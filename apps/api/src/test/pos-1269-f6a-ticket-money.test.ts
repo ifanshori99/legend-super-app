@@ -794,6 +794,52 @@ describe("F6a refund of a ticket line pays its full value", () => {
     );
   });
 
+  it("F6A-19d two tickets on a deposit order, the provider closed ticket A: ticket B's stated minimum is accepted when typed, one rupiah less is refused, and the guest never gets more than paid (legend-5t35t)", async () => {
+    const depositIdr = 20_000;
+    const bill = await paidTwoTicketOrder();
+    const first = await linkTicket(bill.orderId, bill.lines[0]);
+    const second = await linkTicket(bill.orderId, bill.lines[1]);
+    await turnIntoDepositOrder(bill.orderId, depositIdr, TWO_TICKETS_TOTAL_IDR);
+    await payViaProviderAndProviderRefund(
+      bill.orderId,
+      TICKET_TOTAL_IDR,
+      TWO_TICKETS_TOTAL_IDR - depositIdr,
+    );
+    // The provider's money closes ticket A: no cash and no deposit.
+    const a = await refund(bill.orderId, [bill.lines[0]], TICKET_TOTAL_IDR);
+    expect(a.status, JSON.stringify(a.body)).toBeLessThan(300);
+    expect(await statusOf(first)).toBe("refunded");
+    expect(await refundedIdr(bill.orderId)).toBe(0);
+    expect(await depositRefundedIdr(bill.orderId)).toBe(0);
+    // Ticket B: nothing of the provider's money is left to cut, so the floor
+    // and the share paid follow the same rule.
+    const refused = await refund(bill.orderId, [bill.lines[1]], 1_000);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(errorCode(refused.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+    const stated = Number(
+      /Rp([\d.]+)\./
+        .exec(refused.body.error.message as string)![1]!
+        .replaceAll(".", ""),
+    );
+    // Cash room 57.000 plus the whole deposit 20.000 is what the order holds.
+    expect(stated).toBe(TICKET_TOTAL_IDR);
+    const short = await refund(bill.orderId, [bill.lines[1]], stated - 1);
+    expect(short.status, JSON.stringify(short.body)).toBe(422);
+    expect(errorCode(short.body)).toBe("TICKET_REFUND_FULL_LINE_REQUIRED");
+    expect(await statusOf(second)).toBe("issued");
+    expect(await refundedIdr(bill.orderId)).toBe(0);
+    const b = await refund(bill.orderId, [bill.lines[1]], stated);
+    expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
+    expect(await statusOf(second)).toBe("refunded");
+    const cash = await refundedIdr(bill.orderId);
+    const deposit = await depositRefundedIdr(bill.orderId);
+    expect(cash + deposit).toBe(stated);
+    expect(deposit).toBe(depositIdr);
+    expect(TICKET_TOTAL_IDR + cash + deposit).toBeLessThanOrEqual(
+      TWO_TICKETS_TOTAL_IDR,
+    );
+  });
+
   it("F6A-11 mixed bill: a refund that names the food never pays the ticket's money (422 TICKET_REFUND_OVER_LINES)", async () => {
     const bill = await paidMixedOrder();
     const ticket = await linkTicket(bill.orderId, bill.ticketLine);

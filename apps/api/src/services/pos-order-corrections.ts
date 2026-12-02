@@ -1144,6 +1144,11 @@ export async function refundPosOrder(
         0,
         paid - providerOutIdr - refunded - recoveryGivenIdr,
       );
+      // legend-5t35t: the one condition that picks how the deposit share is
+      // taken, for the share paid and for the ticket floor: money that went
+      // back elsewhere (the provider, a voucher or a recovery refund) left the
+      // cash side whole, so the share follows what the order still holds.
+      const depositByHeldMoney = providerOutIdr > 0 || recoveryGivenIdr > 0;
 
       // Items: quantities already refunded by earlier rows, then this request.
       const requested = (input.items ?? []).map(({ itemId, quantity }) => ({
@@ -1395,23 +1400,22 @@ export async function refundPosOrder(
         // a voucher or a recovery refund) left the cash side whole, so the
         // deposit share is taken in proportion to what the order still holds
         // (cash room plus deposit left), never to the original paid-in.
-        depositRefundIdr =
-          providerOutIdr > 0 || recoveryGivenIdr > 0
-            ? depositShareOfHeldIdr({
-                amountIdr: input.amountIdr,
-                roomIdr,
-                depositLeftIdr: Math.max(
-                  0,
-                  Number(order.depositAppliedIdr) - depositRefunded,
-                ),
-              })
-            : depositShareOfRefundIdr({
-                amountIdr: input.amountIdr,
-                posRefundedIdr: posRefunded,
-                depositRefundedIdr: depositRefunded,
-                depositAppliedIdr: Number(order.depositAppliedIdr),
-                paidInIdr: paidIn,
-              });
+        depositRefundIdr = depositByHeldMoney
+          ? depositShareOfHeldIdr({
+              amountIdr: input.amountIdr,
+              roomIdr,
+              depositLeftIdr: Math.max(
+                0,
+                Number(order.depositAppliedIdr) - depositRefunded,
+              ),
+            })
+          : depositShareOfRefundIdr({
+              amountIdr: input.amountIdr,
+              posRefundedIdr: posRefunded,
+              depositRefundedIdr: depositRefunded,
+              depositAppliedIdr: Number(order.depositAppliedIdr),
+              paidInIdr: paidIn,
+            });
         payout = input.amountIdr - depositRefundIdr;
         if (payout === 0) goodsReturnOnly = true;
       }
@@ -1622,7 +1626,7 @@ export async function refundPosOrder(
             depositShareIdr:
               promoApplication || depositLeftIdr === 0
                 ? depositLeftIdr
-                : cutPath
+                : depositByHeldMoney
                   ? depositShareOfHeldIdr({
                       amountIdr: ticketLinesIdr,
                       roomIdr,
