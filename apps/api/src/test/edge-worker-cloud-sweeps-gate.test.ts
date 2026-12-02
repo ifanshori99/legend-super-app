@@ -59,9 +59,21 @@ describe("legend-647 cloud-owned data sweeps never run on the edge", () => {
 
   it("settles paid WFC links only in the cloud (brief 1270 W2)", () => {
     expect(source.match(/handleWfcPaymentPaid\(/g)).toHaveLength(1);
+    // W4 added the pass handler to the same gated block, so it is braced.
     expect(source).toMatch(
-      /if \(event\.name === "payment\.paid" && sweepsCloudOwnedData\)\s*await handleWfcPaymentPaid\(/,
+      /if \(event\.name === "payment\.paid" && sweepsCloudOwnedData\)\s*\{?\s*await handleWfcPaymentPaid\(/,
     );
+  });
+
+  it("expires WFC meal credit only in the cloud (brief 1270 W11)", () => {
+    expect(source.match(/sweepWfcCredits\(/g)).toHaveLength(1);
+    // It sits in the cloud gate that holds the WFC hold sweep: no closing
+    // brace of that block (4 spaces) comes between the gate and the call.
+    const gated = source.match(
+      /if \(sweepsCloudOwnedData\) \{\s*try \{\s*await sweepWfcHolds\(([\s\S]*?)await sweepWfcCredits\(/,
+    );
+    expect(gated).not.toBeNull();
+    expect(gated![1]).not.toMatch(/\n    \}\n/);
   });
 
   it("records WFC refunds only in the cloud (brief 1270 W3)", () => {

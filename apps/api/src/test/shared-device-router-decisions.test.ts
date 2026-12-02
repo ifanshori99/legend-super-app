@@ -234,6 +234,9 @@ const DECISIONS: Record<string, Decision> = {
   "website-admin": "backoffice",
   wfc: "backoffice",
   "wfc-admin": "backoffice",
+  // W5: staff check-in under their own login (plain requireAuth, the same chain as
+  // wfc-admin); never a shared cashier session.
+  "wfc-staff": "backoffice",
   wifi: "backoffice",
   "wifi-guest": "backoffice",
 };

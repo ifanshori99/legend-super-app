@@ -578,6 +578,7 @@ describe("legend-kwxj accounting core", () => {
           paidGatewayIdr: 0,
           paidEdcIdr: 0,
           paidPointsIdr: 0,
+          paidWfcCreditIdr: 0,
           discountIdr: 0,
           grossSalesIdr: 88_000,
           serviceChargeIdr: 0,
