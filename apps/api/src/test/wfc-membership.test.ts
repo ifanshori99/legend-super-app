@@ -45,6 +45,11 @@ import {
   listMyWfcMemberships,
   sweepWfcMembershipHolds,
 } from "../services/wfc-membership.service.ts";
+import {
+  checkInWfcClaim,
+  releaseNoShowWfcClaim,
+} from "../services/wfc-checkin.service.ts";
+import { cancelMyWfcClaim } from "../services/wfc-refund.service.ts";
 import { holdWfcSeat } from "../services/wfc-sale.service.ts";
 import { createWfcSeat, setWfcProduct } from "../services/wfc-seat.service.ts";
 import { seedFacility } from "./facility-entitlement-helpers.ts";
@@ -899,6 +904,122 @@ describe("a refunded pass (W4 review P2)", () => {
       expect(await visitsOf(s.world, pass.id)).toHaveLength(1);
     });
   }
+});
+
+// ---- a visit cancelled or used (W3 and W5 on a monthly visit, review P2) ----
+
+const HOUR = 60 * MINUTE;
+
+describe("a visit cancelled or used", () => {
+  it("cancelled 24 hours or more ahead: the visit is back, no refund is filed", async () => {
+    const s = await shop();
+    const { pass, scope } = await activePass(s);
+    const startsAt = wibAt(wibDate(2), "14:00");
+    const visit = await bookWfcVisit(scope, pass.id, { startsAt });
+    const cancelled = await cancelMyWfcClaim(
+      scope,
+      visit.id,
+      new Date(new Date(startsAt).getTime() - 24 * HOUR),
+    );
+    expect(cancelled.status).toBe("cancelled");
+    expect(
+      await q(s.world, "SELECT id FROM payment_refunds WHERE tenant_id = $1", [
+        s.world.tenantId,
+      ]),
+    ).toEqual([]);
+    expect(await getWfcMembership(scope, pass.id)).toMatchObject({
+      visitsUsed: 0,
+      paidIdr: PRICE,
+    });
+    // The day is free again.
+    await bookWfcVisit(scope, pass.id, { startsAt });
+  });
+
+  it("cancelled under 24 hours ahead is a 409; after the start the guard refuses it", async () => {
+    const s = await shop();
+    const { pass, scope } = await activePass(s);
+    const startsAt = new Date(tomorrowAt("14:00"));
+    const visit = await bookWfcVisit(scope, pass.id, {
+      startsAt: startsAt.toISOString(),
+    });
+    expect(
+      await failure(
+        cancelMyWfcClaim(
+          scope,
+          visit.id,
+          new Date(startsAt.getTime() - 24 * HOUR + MINUTE),
+        ),
+      ),
+    ).toEqual({ status: 409, code: "WFC_CANCEL_TOO_LATE" });
+    // The slot began a minute ago by the database clock (fixture: no guard).
+    const client = await owner.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL session_replication_role = replica");
+      await client.query(
+        `UPDATE wfc_seat_reservations
+            SET slot = tstzrange(now() - interval '1 minute', now() + interval '119 minutes', '[)')
+          WHERE id = $1`,
+        [visit.id],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    // The app clock says two days ahead: only the guard knows it started.
+    expect(
+      await failure(
+        cancelMyWfcClaim(scope, visit.id, new Date(Date.now() - 48 * HOUR)),
+      ),
+    ).toEqual({ status: 409, code: "WFC_CLAIM_STARTED" });
+    expect(await visitsOf(s.world, pass.id)).toMatchObject([
+      { status: "confirmed" },
+    ]);
+  });
+
+  it("check-in and no-show (W5) keep the visit counted", async () => {
+    const s = await shop({ seats: 2 });
+    const { pass, scope } = await activePass(s, undefined, s.twoVisits);
+    const firstAt = new Date(wibAt(wibDate(1), "14:00"));
+    const secondAt = new Date(wibAt(wibDate(2), "14:00"));
+    const first = await bookWfcVisit(scope, pass.id, {
+      startsAt: firstAt.toISOString(),
+    });
+    const second = await bookWfcVisit(scope, pass.id, {
+      startsAt: secondAt.toISOString(),
+    });
+    const released = await releaseNoShowWfcClaim(
+      s.world.context,
+      s.actor,
+      { claimId: first.id },
+      new Date(firstAt.getTime() + 60 * MINUTE),
+    );
+    expect(released.status).toBe("no_show");
+    const checked = await checkInWfcClaim(
+      s.world.context,
+      s.actor,
+      { claimId: second.id },
+      new Date(secondAt.getTime() + 5 * MINUTE),
+    );
+    expect(checked.status).toBe("checked_in");
+    expect(await getWfcMembership(scope, pass.id)).toMatchObject({
+      visitsUsed: 2,
+    });
+    expect(
+      await failure(
+        bookWfcVisit(scope, pass.id, { startsAt: wibAt(wibDate(3), "14:00") }),
+      ),
+    ).toMatchObject({ status: 409, code: "WFC_NO_VISIT_LEFT" });
+    expect(
+      (await visitsOf(s.world, pass.id)).map((v) => [v.status, v.paid_idr]),
+    ).toEqual([
+      ["no_show", "0"],
+      ["checked_in", "0"],
+    ]);
+  });
 });
 
 // ---- visits -------------------------------------------------------------------
