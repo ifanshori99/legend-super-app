@@ -58,6 +58,7 @@ import { readDbClock } from "./access.service.ts";
 import { recordAudit } from "./core-audit.ts";
 import { appendOutbox } from "./core-outbox.ts";
 import { HttpError } from "../lib/http-error.ts";
+import { logger } from "../lib/logger.ts";
 import {
   assertLineFits,
   assertOrderBudget,
@@ -1344,6 +1345,56 @@ export async function refileRecoveryRefundAfterFailure(
 
 const MANUAL_REFUND_EVENT = "order_issue.manual_refund_approved";
 
+const AUDIT_REPLAY_FAILED = "order_issue.held_replay_failed";
+
+/** Alarm row of a replay that threw on a system close: once per issue and hold. */
+async function auditReplayFailed(
+  tx: Tx,
+  context: ScopedTenantContext,
+  input: { issueId: string; outletId: string; holdId: string; now: Date },
+): Promise<void> {
+  const tenantId = context.tenant.tenantId;
+  const [existing] = await tx
+    .select({ id: auditLogs.id })
+    .from(auditLogs)
+    .where(
+      and(
+        eq(auditLogs.tenantId, tenantId),
+        sql`${auditLogs.event}->>'objectId' = ${input.issueId}`,
+        sql`${auditLogs.event}->>'action' = ${AUDIT_REPLAY_FAILED}`,
+        sql`${auditLogs.event}->'maskedChanges'->'after'->>'holdId' = ${input.holdId}`,
+      ),
+    )
+    .limit(1);
+  if (existing) return;
+  await recordAudit(
+    tx,
+    context,
+    {
+      id: createUlid(input.now.getTime()),
+      tenantId,
+      outletId: input.outletId,
+      actorType: "system",
+      actorId: null,
+      deviceId: null,
+      action: AUDIT_REPLAY_FAILED,
+      objectType: "order_issue",
+      objectId: input.issueId,
+      reason:
+        "Refund item gagal yang ditahan tidak bisa dijalankan ulang setelah hold ditutup: perlu dicek orang",
+      maskedChanges: {
+        before: null,
+        after: { id: input.issueId, holdId: input.holdId },
+      },
+      ipHash: null,
+      sensitiveAccess: false,
+      retentionClass: "audit_2y",
+      createdAt: toIsoDateTime(input.now),
+    },
+    ["id", "holdId"],
+  );
+}
+
 /**
  * legend-77vru: finance closed a refund hold of `intentId` (any resolution).
  * Every ORD-09 refund the hold kept back (audit `blockedReason`
@@ -1361,12 +1412,18 @@ const MANUAL_REFUND_EVENT = "order_issue.manual_refund_approved";
  * A replay that is still held (another open hold) or ends in another block
  * changes nothing more than an audit row. Only held issues are touched.
  * The caller holds the intent row lock. Returns the number of issues replayed.
+ * `isolate` (the closes the system makes: webhook, provider fact): each issue
+ * runs in a savepoint and a failure only logs and audits
+ * `order_issue.held_replay_failed`, so the close itself (the fact, the hold,
+ * the webhook row) never fails on a replay; nothing is filed then. The manual
+ * resolve may throw.
  */
 export async function replayHeldRecoveryRefunds(
   tx: Tx,
   context: ScopedTenantContext,
   intentId: string,
   holdId: string,
+  options: { isolate?: boolean } = {},
 ): Promise<number> {
   const tenantId = context.tenant.tenantId;
   // The database clock, moved past the last fact on the intent (the caller
@@ -1378,7 +1435,8 @@ export async function replayHeldRecoveryRefunds(
     await readDbClock(tx),
   );
   const candidates = await tx.execute(sql`
-    SELECT i.id::text AS id, o.created_at AS order_created_at
+    SELECT i.id::text AS id, i.outlet_id::text AS outlet_id,
+           o.created_at AS order_created_at
       FROM order_issues i
       JOIN orders o ON o.tenant_id = i.tenant_id AND o.id = i.order_id
      WHERE i.tenant_id = ${tenantId}
@@ -1400,8 +1458,10 @@ export async function replayHeldRecoveryRefunds(
                           AND c.payment_intent_id = ${intentId}::uuid))
      ORDER BY i.id
   `);
-  let replayed = 0;
-  for (const row of candidates.rows) {
+  const replayIssue = async (
+    tx: Tx,
+    row: (typeof candidates.rows)[number],
+  ): Promise<number> => {
     const issueId = String(row.id);
     const [held] = await tx
       .select({ id: auditLogs.id })
@@ -1422,7 +1482,7 @@ export async function replayHeldRecoveryRefunds(
         ),
       )
       .limit(1);
-    if (!held) continue;
+    if (!held) return 0;
     const [failed] = await tx
       .select()
       .from(paymentRefunds)
@@ -1440,8 +1500,7 @@ export async function replayHeldRecoveryRefunds(
       .limit(1);
     if (failed) {
       await refileRecoveryRefundAfterFailure(tx, context, failed, now);
-      replayed += 1;
-      continue;
+      return 1;
     }
     const [first] = await tx
       .select()
@@ -1456,7 +1515,7 @@ export async function replayHeldRecoveryRefunds(
       )
       .orderBy(domainEventOutbox.sequence)
       .limit(1);
-    if (!first) continue;
+    if (!first) return 0;
     const idempotencyKey =
       `${MANUAL_REFUND_EVENT}:${issueId}:hold:${holdId}`.slice(0, 100);
     const [done] = await tx
@@ -1471,7 +1530,7 @@ export async function replayHeldRecoveryRefunds(
         ),
       )
       .limit(1);
-    if (done) continue;
+    if (done) return 0;
     const [last] = await tx
       .select({
         last: sql<number>`coalesce(max(${domainEventOutbox.sequence}), 0)`,
@@ -1499,7 +1558,47 @@ export async function replayHeldRecoveryRefunds(
       direction: null,
       peerId: null,
     });
-    replayed += 1;
+    return 1;
+  };
+  let replayed = 0;
+  for (const row of candidates.rows) {
+    if (options.isolate !== true) {
+      replayed += await replayIssue(tx, row);
+      continue;
+    }
+    // A system close (webhook, provider fact) must never fail on a replay: the
+    // replay runs in a savepoint; when it throws, only it is undone and the
+    // failure is logged and audited once per issue and hold.
+    try {
+      replayed += await tx.transaction((savepoint) =>
+        replayIssue(savepoint as unknown as Tx, row),
+      );
+    } catch (error) {
+      logger.error(
+        {
+          holdId,
+          orderIssueId: String(row.id),
+          error: error instanceof Error ? error.message : "unknown",
+        },
+        "held ORD-09 refund replay failed",
+      );
+      try {
+        await auditReplayFailed(tx, context, {
+          issueId: String(row.id),
+          outletId: String(row.outlet_id),
+          holdId,
+          now,
+        });
+      } catch (auditError) {
+        logger.error(
+          {
+            holdId,
+            error: auditError instanceof Error ? auditError.message : "unknown",
+          },
+          "held ORD-09 refund replay audit failed",
+        );
+      }
+    }
   }
   return replayed;
 }

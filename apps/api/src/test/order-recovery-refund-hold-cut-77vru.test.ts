@@ -727,4 +727,95 @@ describe("legend-77vru holds the system closes by itself replay the held refund"
     expect(refunds).toHaveLength(1);
     expect(refunds[0]!.amount_idr).toBe(ROTI_WANTED);
   });
+
+  /**
+   * Makes every replay of this tenant throw: a trigger refuses the replayed
+   * event (the outbox is immutable, so the stored one cannot be broken).
+   */
+  async function replayThrows<T>(run: () => Promise<T>): Promise<T> {
+    const name = `t77vru_${w.tenant.tenantId.replaceAll("-", "").slice(0, 12)}`;
+    await owner.query(
+      `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'forced replay failure'; END $$`,
+    );
+    await owner.query(
+      `CREATE TRIGGER ${name} BEFORE INSERT ON domain_event_outbox
+         FOR EACH ROW WHEN (NEW.tenant_id = '${w.tenant.tenantId}'
+           AND NEW.event->>'idempotencyKey' LIKE '%:hold:%')
+         EXECUTE FUNCTION ${name}()`,
+    );
+    try {
+      return await run();
+    } finally {
+      await owner.query(`DROP TRIGGER ${name} ON domain_event_outbox`);
+      await owner.query(`DROP FUNCTION ${name}()`);
+    }
+  }
+
+  it("HC-11 a replay that throws on a live-own close: the provider fact is recorded, the hold closed, the failure audited once, nothing is refunded", async () => {
+    const made = await paidRoti();
+    const paymentRef = await evidenceRefOf(made.intentId);
+    const refundId = `PRF-${randomBytes(4).toString("hex")}`;
+    const holdId = await insertHold({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      reason:
+        "Refund penyedia dibukukan dengan menghitung refund kami yang belum final (REFUND_LIVE_OWN)",
+      webhookEventId: liveOwnKey(made.intentId, paymentRef, refundId),
+      providerRefundId: refundId,
+      paymentRef,
+    });
+    await deliver(made.event);
+    const outcome = await replayThrows(() =>
+      recordProviderFact(made.intentId, refundId, paymentRef, BIG_HOLD),
+    );
+
+    expect(outcome.status).toBe("recorded");
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
+    const { rows: facts } = await owner.query(
+      `SELECT 1 FROM payment_provider_refunds
+        WHERE tenant_id = $1 AND payment_intent_id = $2 AND provider_refund_id = $3`,
+      [w.tenant.tenantId, made.intentId, refundId],
+    );
+    expect(facts).toHaveLength(1);
+    expect(
+      await auditCount(made.issueId, "order_issue.held_replay_failed"),
+    ).toBe(1);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+  });
+
+  it("HC-12 a replay that throws on a webhook close: the hold is closed, the call does not throw, the failure is audited, nothing is refunded", async () => {
+    const made = await paidRoti();
+    const paymentRef = await evidenceRefOf(made.intentId);
+    const refundId = `PRF-${randomBytes(4).toString("hex")}`;
+    const holdId = await insertHold({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      reason: HOLD_TRANSACTION_CONFLICT_REASON,
+      webhookEventId: randomUUID(),
+      providerRefundId: refundId,
+      paymentRef,
+    });
+    await deliver(made.event);
+    await insertFact({
+      intentId: made.intentId,
+      amountIdr: BIG_HOLD,
+      providerRefundId: refundId,
+      paymentRef,
+    });
+    await replayThrows(() =>
+      closeFirstPassHoldCoveredByFact(
+        tenantScope(w.tenant.tenantId),
+        { id: randomUUID() } as never,
+        { refundId, paymentId: paymentRef },
+        new Date(),
+      ),
+    );
+
+    expect((await holdRow(holdId)).resolution).toBe("counted_against_intent");
+    expect(
+      await auditCount(made.issueId, "order_issue.held_replay_failed"),
+    ).toBe(1);
+    expect(await issueRefunds(made.issueId)).toHaveLength(0);
+  });
 });

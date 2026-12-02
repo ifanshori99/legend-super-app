@@ -411,6 +411,7 @@ export async function recordProviderRefundInTx(
           context,
           input.expectedIntentId,
           id,
+          { isolate: true },
         );
     }
   };

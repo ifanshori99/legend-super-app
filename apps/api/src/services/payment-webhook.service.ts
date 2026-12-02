@@ -2106,7 +2106,9 @@ async function replayHeldRecoveryRefundsOf(
   const { replayHeldRecoveryRefunds } =
     await import("./order-recovery-refund.ts");
   for (const { id } of closed)
-    await replayHeldRecoveryRefunds(tx, context, intentId, id);
+    await replayHeldRecoveryRefunds(tx, context, intentId, id, {
+      isolate: true,
+    });
 }
 
 /** 1139 P1-1: the event was held on first processing (no refund of ours
