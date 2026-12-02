@@ -866,4 +866,31 @@ describe("legend-7hgg2 the journal of an approved CASH manual close", () => {
     await post(world, manualRefunded(world, goodId, good));
     expect(await journalCount(world)).toBe(count + 1);
   });
+
+  it("dfkgi-j-05 a replayed approval (the event twice, under different event ids) books the cash once", async () => {
+    const world = await makeWorld(await makeTenant());
+    const posRefundId = randomUUID();
+    await postPosRefundJournal(world, posRefundId, {
+      depositIdr: 0,
+      clearingIdr: PART,
+    });
+    const seed: CloseSeed = {
+      posRefundId,
+      intentId: null,
+      amountIdr: PART,
+      debit: "gateway_clearing",
+      cash: cashOf(),
+    };
+    const closeId = await seedClose(world, seed);
+    const count = await journalCount(world);
+    const cashBefore = await balanceOf(world, "cash_on_hand");
+    await post(world, manualRefunded(world, closeId, seed));
+    const again = await deliver(
+      world.tenant,
+      manualRefunded(world, closeId, seed),
+    );
+    expect(again.status).toBe("already_posted");
+    expect(await journalCount(world)).toBe(count + 1);
+    expect(await balanceOf(world, "cash_on_hand")).toBe(cashBefore - PART);
+  });
 });

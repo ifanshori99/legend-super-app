@@ -490,6 +490,8 @@ describe("legend-dfkgi cash manual close hardening", () => {
     expect(second.body).toEqual(first.body);
     expect(await movementsOf(close.id)).toHaveLength(1);
     expect(await eventsOf(close.id)).toHaveLength(1);
+    // The journal side of one event: pos-gateway-manual-close-journal-e20gv
+    // (dfkgi-j-05) posts a replayed cash close once.
     expect(await expectedCashOf(shiftId)).toBe(before - 25_000);
   });
 

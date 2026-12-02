@@ -63,6 +63,7 @@ import {
   type PrintPaperWidth,
   type PrintPayload,
 } from "@starter/shared/pos";
+import { HttpError } from "../lib/http-error.ts";
 import { db } from "../db/index.ts";
 import { approvalPolicies } from "../db/schema/platform-access.ts";
 import { approvalRequests } from "../db/schema/platform-approval.ts";
@@ -637,6 +638,18 @@ export async function listCashMovements(
 
 // ---- Cash movement ----------------------------------------------------------
 
+/**
+ * legend-dfkgi: keys the system writes on its own cash_outs (manual close of a
+ * gateway refund, manual refund of a till-paid charge, void of a charge). A
+ * cashier's own movement may never carry one: a hand-made row under such a key
+ * would block, or be taken for, the system's.
+ */
+const RESERVED_CASH_KEY_PREFIXES = [
+  "pos-gateway-close:",
+  "manual-charge-refund:",
+  "void-charge:",
+] as const;
+
 export async function recordCashMovement(
   context: ScopedTenantContext,
   caller: ShiftCaller,
@@ -645,6 +658,12 @@ export async function recordCashMovement(
   input: RecordCashMovementInput,
 ): Promise<PosCashMovement> {
   const { idempotencyKey, ...rest } = input;
+  if (RESERVED_CASH_KEY_PREFIXES.some((p) => idempotencyKey.startsWith(p)))
+    throw new HttpError(
+      422,
+      "CASH_MOVEMENT_KEY_RESERVED",
+      "Kunci idempotensi ini dicadangkan sistem; pakai kunci lain.",
+    );
   // Spaces alone are not a reason: trim before the length check (the contract
   // schema trims too; this keeps direct callers honest). Length is in code
   // points, as the database check counts them ("😀😀" is 2, not 4).

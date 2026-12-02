@@ -916,6 +916,31 @@ describe("POS-03 cash in, cash out and drops", () => {
     expect(names.filter((n) => n === "cash_movement.recorded")).toHaveLength(3);
   });
 
+  it("legend-dfkgi: an idempotency key the system reserves for its own cash_outs is 422 and records nothing", async () => {
+    const cashier = await newCashier();
+    const shift = await openShift(cashier);
+    for (const prefix of [
+      "pos-gateway-close:",
+      "manual-charge-refund:",
+      "void-charge:",
+    ]) {
+      const response = await move(cashier, shift.id, {
+        type: "cash_out",
+        amountIdr: 1_000,
+        idempotencyKey: `${prefix}${randomUUID()}`,
+      });
+      expect(response.status, prefix).toBe(422);
+      expect(response.body.error?.code, prefix).toBe(
+        "CASH_MOVEMENT_KEY_RESERVED",
+      );
+    }
+    const { rows } = await owner.query(
+      "SELECT 1 FROM cash_movements WHERE tenant_id = $1 AND shift_id = $2",
+      [tenant.tenantId, shift.id],
+    );
+    expect(rows).toHaveLength(0);
+  });
+
   it("rejects a movement with no reason, a too short reason, zero or negative amount, an unknown type or extra fields (rejected, VALIDATION_ERROR)", async () => {
     const cashier = await newCashier();
     const shift = await openShift(cashier);
