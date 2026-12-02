@@ -24,6 +24,9 @@
 // row for its INSERT, which that FOR UPDATE would block, so waiting for lock 1
 // after the row lock would be a cycle. An entity created in between is only
 // try-locked (`tryLockChartOfAccounts`); failure aborts the import, never waits.
+// The same holds for locks 3 and 4: the import takes them (for the sections it
+// runs) right after lock 1 and before the row lock, so the tax and service-charge
+// owner writers, which hold them while waiting for that KEY SHARE, cannot cycle.
 // Holders today: tenant creation takes 3 then 4; legal-entity creation takes 1;
 // outlet creation takes 2 then 4; each owner writer takes exactly one. The
 // backfill runs each domain in its own transaction and, within one domain,
