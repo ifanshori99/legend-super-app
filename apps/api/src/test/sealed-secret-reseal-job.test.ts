@@ -420,6 +420,29 @@ const SPECS: Spec[] = [
     aad: (c) => `wfc-payment-link:${c.tenant}:${c.id}`,
   },
   {
+    // wfc-membership.service.ts wfcMembershipLinkSealAad(); a token-only update
+    // passes the pass guard (not a frozen column, status unchanged).
+    table: "wfc_memberships",
+    column: "payment_link_token_sealed",
+    defaults: () => ({
+      status: "pending_payment",
+      starts_on: "2098-01-01",
+      ends_on: "2098-01-30",
+      visits: 2,
+      visit_minutes: 60,
+      seat_fee_idr: 50_000,
+      credit_idr: 10_000,
+      price_idr: 70_000,
+      floor_idr: 1,
+      paid_idr: 0,
+      refunded_idr: 0,
+      hold_expires_at: new Date(Date.now() + 45 * 60_000),
+    }),
+    scope: "tenant",
+    encoding: "text",
+    aad: (c) => `wfc-membership-link:${c.tenant}:${c.id}`,
+  },
+  {
     // lib/push-subscription.ts associatedData(); key_version is kept in step by the job.
     table: "push_subscriptions",
     column: "subscription_ciphertext",
@@ -741,10 +764,10 @@ describe("[legend-tetyr] registry", () => {
     });
   });
 
-  it("covers the 19 sealed columns, each once", () => {
+  it("covers the 20 sealed columns, each once", () => {
     const keys = SEALED_SECRET_COLUMNS.map(keyOf).sort();
     expect(keys).toEqual(SPECS.map(keyOf).sort());
-    expect(new Set(keys).size).toBe(19);
+    expect(new Set(keys).size).toBe(20);
   });
 
   it("every registry column exists with the declared type, and tenant tables have tenant_id", async () => {
