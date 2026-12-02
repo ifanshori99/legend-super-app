@@ -435,6 +435,10 @@ const paymentPosGatewayManualRefundedSchema = z.object({
   paymentIntentId: z.string().uuid().nullable(),
   amountIdr: idr,
   debitAccount: z.enum(["customer_deposit", "gateway_clearing"]),
+  // legend-7hgg2: events of a transfer close (before this) carry no method.
+  method: z.enum(["transfer", "cash"]).optional(),
+  shiftId: z.string().uuid().nullable().optional(),
+  cashMovementId: z.string().uuid().nullable().optional(),
   approvedAt: time.optional(),
 });
 
@@ -3452,11 +3456,19 @@ export async function autoJournalFactOf(
             eq(posGatewayManualCloses.id, p.closeId),
           ),
         );
-      // Restrictive: only an approved transfer close of this very event books.
+      // Restrictive: only an approved close of this very event books, a cash
+      // one only with the drawer movement that paid it.
+      const method = p.method ?? "transfer";
       if (
         !close ||
         close.status !== "approved" ||
-        close.method !== "transfer" ||
+        close.method !== method ||
+        (method === "cash"
+          ? close.shiftId === null ||
+            close.shiftId !== p.shiftId ||
+            close.cashMovementId === null ||
+            close.cashMovementId !== p.cashMovementId
+          : close.shiftId !== null || close.cashMovementId !== null) ||
         close.decidedAt === null ||
         close.debitAccount !== p.debitAccount ||
         Number(close.amountIdr) !== p.amountIdr ||
@@ -3503,7 +3515,8 @@ export async function autoJournalFactOf(
         amounts: {
           depositIdr: deposit ? p.amountIdr : 0,
           clearingIdr: deposit ? 0 : p.amountIdr,
-          amountIdr: p.amountIdr,
+          bankIdr: method === "cash" ? 0 : p.amountIdr,
+          cashIdr: method === "cash" ? p.amountIdr : 0,
         },
         sourceId: close.id,
         outletId: close.outletId,

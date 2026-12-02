@@ -3,9 +3,8 @@
 //
 // Two steps, two people, both `payment.reconcile` at the POS refund's outlet:
 // - propose: amount (at most what is still owed, less other open proposals of
-//   the part: only one open per part), method, note, optional transfer
-//   reference. Only `transfer` is paid here: cash would leave a till without a
-//   shift movement, so `cash` is refused (422) until a card builds it.
+//   the part: only one open per part), method (`transfer` or `cash`), note,
+//   optional transfer reference.
 //   `cap_shortfall` also needs `financeConfirmed` (the guest may already have
 //   been paid through another refund: finance says they were not).
 // - approve (never the proposer: 409 APPROVER_IS_PROPOSER, also a CHECK): the
@@ -16,6 +15,15 @@
 //   409) and is stored on the row. The approval appends the auto-journal event
 //   `payment.pos_gateway_manual_refunded` (Dr that account / Cr bank): with the
 //   accounting module off the mark is approved without a journal, like payroll.
+//   A `cash` close (legend-7hgg2) is paid from a shift drawer: the approver
+//   names `shiftId`, which must be OPEN at the close's outlet (409
+//   POS_GATEWAY_CLOSE_SHIFT_REQUIRED / _NO_OPEN_SHIFT) and hold the cash (409
+//   POS_GATEWAY_CLOSE_DRAWER_SHORT, never below zero). The shift is locked last
+//   (order, intent, close, shift), a `cash_out` movement (key
+//   `pos-gateway-close:<id>`) goes on it, and the journal credits `cash_on_hand`
+//   instead of `bank`. The cash_out is not journalled by
+//   `cash_movement.recorded` (no such event is appended), like the manual charge
+//   refund (985). A transfer close takes no shift (422).
 // - reject: the proposer or another reconciler; the part stays listed.
 // An approved row leaves the part's owed amount (pos-refund-gateway-followup.ts)
 // and holds the intent cap (`refundableBalance`), so no refund of the intent
@@ -27,6 +35,8 @@ import { AccessError, assertSurfaceAccess } from "@starter/shared/access";
 import {
   createUlid,
   encodeCursor,
+  idr,
+  outletIdSchema,
   userIdSchema,
   type ScopedTenantContext,
 } from "@starter/shared/core";
@@ -35,10 +45,12 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { db } from "../db/index.ts";
 import {
+  cashMovements,
   orders,
   paymentIntents,
   posGatewayManualCloses,
   posOrderRefunds,
+  posShifts,
 } from "../db/schema/index.ts";
 import { withTenant } from "../db/tenant.ts";
 import { HttpError } from "../lib/http-error.ts";
@@ -55,7 +67,15 @@ import {
   loadTenantAccessInTransaction,
   type Tx,
 } from "./permission-resolver.ts";
+import { cashOutExceedsDrawer } from "./pos-cash-guard.ts";
 import { owedPartOf } from "./pos-refund-gateway-followup.ts";
+import {
+  assertShiftOutflowBound,
+  auditShift,
+  liveExpectedCashIdr,
+  shiftFingerprint,
+  type ShiftCaller,
+} from "./pos-shift-support.ts";
 import { parseFollowupCursor } from "./system-refund-followup.ts";
 
 type TenantId = ScopedTenantContext["tenant"]["tenantId"];
@@ -87,6 +107,7 @@ export function posGatewayManualCloseView(row: CloseRow): View {
     decidedAt: row.decidedAt?.toISOString() ?? null,
     rejectReason: row.rejectReason,
     debitAccount: row.debitAccount,
+    shiftId: row.shiftId,
   });
 }
 
@@ -130,6 +151,7 @@ async function auditClose(
           source: input.row.source,
           // Not `debitAccount`: the audit masker denies any key naming an account.
           debitRole: input.row.debitAccount,
+          method: input.row.method,
         },
       },
       ipHash: null,
@@ -137,7 +159,7 @@ async function auditClose(
       retentionClass: "audit_2y",
       createdAt: input.now.toISOString(),
     },
-    ["amountIdr", "status", "source", "debitRole"],
+    ["amountIdr", "status", "source", "debitRole", "method"],
   );
 }
 
@@ -211,12 +233,6 @@ export async function proposePosGatewayManualClose(
     const tenantId = context.tenant.tenantId;
     const refund = await refundOf(tx, tenantId, body.posRefundId);
     await authorize(tx, context, actor, "payment.reconcile", refund.outletId);
-    if (body.method !== "transfer")
-      throw new HttpError(
-        422,
-        "MANUAL_CASH_NOT_SUPPORTED",
-        "Only a bank transfer can be marked as paid back by hand; cash is not supported yet.",
-      );
     await lockPart(tx, tenantId, refund, body.paymentIntentId);
     return idempotentPaymentAdminWrite(
       tx,
@@ -277,7 +293,7 @@ export async function proposePosGatewayManualClose(
             paymentIntentId: body.paymentIntentId,
             source: part.reason,
             amountIdr: body.amountIdr,
-            method: "transfer",
+            method: body.method,
             note: body.note,
             reference: body.reference ?? null,
             financeConfirmed: body.financeConfirmed,
@@ -353,10 +369,10 @@ export async function approvePosGatewayManualClose(
   context: ScopedTenantContext,
   actor: string,
   params: { closeId: string },
-  input: contract.ApproveRefundInput,
+  input: contract.ApprovePosGatewayManualCloseInput,
   options: { readonly mfaVerified: boolean },
 ): Promise<View> {
-  const body = contract.approveRefundInputSchema.parse(input);
+  const body = contract.approvePosGatewayManualCloseInputSchema.parse(input);
   return withTenant(db, context, async (tx) => {
     const tenantId = context.tenant.tenantId;
     const [probe] = await tx
@@ -390,7 +406,11 @@ export async function approvePosGatewayManualClose(
       actor,
       body.idempotencyKey,
       "pos-gateway-manual-close.approve",
-      { closeId: params.closeId, note: body.note ?? null },
+      {
+        closeId: params.closeId,
+        note: body.note ?? null,
+        ...(body.shiftId ? { shiftId: body.shiftId } : {}),
+      },
       async () => {
         const [row] = await tx
           .select()
@@ -407,6 +427,12 @@ export async function approvePosGatewayManualClose(
           throw conflict(
             "POS_GATEWAY_CLOSE_DECIDED",
             `This proposal is already ${row.status}.`,
+          );
+        if (row.method !== "cash" && body.shiftId)
+          throw new HttpError(
+            422,
+            "POS_GATEWAY_CLOSE_SHIFT_NOT_ALLOWED",
+            "A transfer is not paid from a shift drawer.",
           );
         await assertProviderNotRefunded(tx, tenantId, row.paymentIntentId);
         // Derived again under the locks: what is owed now, never what it was.
@@ -451,6 +477,17 @@ export async function approvePosGatewayManualClose(
           row.paymentIntentId,
         );
         const now = await dbNow(tx);
+        // The shift last: locked FOR UPDATE, so the drawer figures cannot move
+        // between the check and the cash_out.
+        const cash =
+          row.method === "cash"
+            ? await payFromShift(tx, context, {
+                actor,
+                close: row,
+                shiftId: body.shiftId,
+                now,
+              })
+            : null;
         const [updated] = await tx
           .update(posGatewayManualCloses)
           .set({
@@ -458,6 +495,8 @@ export async function approvePosGatewayManualClose(
             decidedBy: actor,
             decidedAt: now,
             debitAccount,
+            shiftId: cash?.shiftId ?? null,
+            cashMovementId: cash?.movementId ?? null,
           })
           .where(
             and(
@@ -491,6 +530,9 @@ export async function approvePosGatewayManualClose(
             paymentIntentId: updated.paymentIntentId,
             amountIdr: Number(updated.amountIdr),
             debitAccount,
+            method: updated.method,
+            shiftId: updated.shiftId,
+            cashMovementId: updated.cashMovementId,
             approvedAt: now.toISOString(),
           },
           now,
@@ -499,6 +541,104 @@ export async function approvePosGatewayManualClose(
       },
     );
   });
+}
+
+/**
+ * A cash close leaves the drawer of an open shift of the close's outlet as a
+ * `cash_out` (pattern of the manual charge refund, 985). The approver names the
+ * shift (the proposer may not be on shift now): they hold `pos.refund.approve`
+ * at this outlet and the movement is audited with their id. The shift must be
+ * open here, of this outlet, within the safe-integer bound and hold the cash;
+ * the expected cash never goes below zero through this payout.
+ */
+async function payFromShift(
+  tx: Tx,
+  context: ScopedTenantContext,
+  input: { actor: string; close: CloseRow; shiftId?: string; now: Date },
+): Promise<{ shiftId: string; movementId: string }> {
+  const { actor, close, now } = input;
+  const tenantId = context.tenant.tenantId;
+  if (!input.shiftId)
+    throw conflict(
+      "POS_GATEWAY_CLOSE_SHIFT_REQUIRED",
+      "Pick the open cashier shift the cash is paid from.",
+    );
+  const [shift] = await tx
+    .select()
+    .from(posShifts)
+    .where(
+      and(eq(posShifts.tenantId, tenantId), eq(posShifts.id, input.shiftId)),
+    )
+    .for("update");
+  if (
+    !shift ||
+    shift.outletId !== close.outletId ||
+    shift.status !== "open" ||
+    now < shift.openedAt
+  )
+    throw conflict(
+      "POS_GATEWAY_CLOSE_NO_OPEN_SHIFT",
+      "The cashier shift is not open at this outlet; pick an open shift.",
+    );
+  const amountIdr = Number(close.amountIdr);
+  const drawerShort = conflict(
+    "POS_GATEWAY_CLOSE_DRAWER_SHORT",
+    "The drawer of this shift does not hold enough cash for this refund.",
+  );
+  await assertShiftOutflowBound(tx, shift, amountIdr);
+  if (await cashOutExceedsDrawer(tx, shift, amountIdr)) throw drawerShort;
+  // Kept apart from the shared drawer guard on purpose (rule of 985): other
+  // cash flows may let a shift's expected cash go negative, a NEW manual cash
+  // refund never does. The shift is locked FOR UPDATE above.
+  if (amountIdr > (await liveExpectedCashIdr(tx, shift))) throw drawerShort;
+  const userId = userIdSchema.parse(actor);
+  const outletId = outletIdSchema.parse(close.outletId);
+  const [movement] = await tx
+    .insert(cashMovements)
+    .values({
+      tenantId,
+      outletId: close.outletId,
+      shiftId: shift.id,
+      type: "cash_out",
+      amountIdr: idr(amountIdr),
+      reasonNote: "Refund gateway POS dibayar tunai (tanda manual)",
+      recordedBy: actor,
+      recordedAt: now,
+      approvedBy: null,
+      needsApproval: false,
+      idempotencyKey: `pos-gateway-close:${close.id}`,
+      requestFingerprint: shiftFingerprint({
+        op: "pos_gateway_close.cash",
+        outletId,
+        shiftId: shift.id,
+        userId,
+        body: { closeId: close.id },
+      }),
+    })
+    .returning();
+  if (!movement) throw new Error("Cash movement insert returned no row");
+  const caller: ShiftCaller = { userId, deviceId: null };
+  await auditShift(
+    tx,
+    context,
+    {
+      action: "pos_shift.cash_movement_recorded",
+      outletId,
+      objectType: "cash_movement",
+      objectId: movement.id,
+      caller,
+      before: null,
+      after: {
+        id: movement.id,
+        shiftId: shift.id,
+        type: "cash_out",
+        amountIdr,
+      },
+      reason: movement.reasonNote,
+    },
+    now,
+  );
+  return { shiftId: shift.id, movementId: movement.id };
 }
 
 /**

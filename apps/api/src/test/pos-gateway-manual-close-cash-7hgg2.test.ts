@@ -562,7 +562,7 @@ describe("legend-7hgg2 cash manual close", () => {
     expect(await expectedCashOf(shiftId)).toBe(100_000);
   });
 
-  it("two approvals at once take the cash once, replay of the same key returns the first answer", async () => {
+  it("two approvals at once take the cash once", async () => {
     const shiftId = await newShift(100_000);
     const { close } = await cashClose(25_000);
     const results = await Promise.all([

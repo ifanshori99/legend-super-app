@@ -31,6 +31,7 @@ import { user } from "./user";
 import { paymentIntents } from "./payment";
 import { outlets, tenants } from "./platform-org";
 import { posOrderRefunds } from "./pos-order";
+import { cashMovements, posShifts } from "./pos-shift";
 
 /**
  * One proposal (and, once decided, its outcome) to close the owed gateway part
@@ -42,6 +43,9 @@ import { posOrderRefunds } from "./pos-order";
  * - `debit_account`: the account role the journal debits, set on approval to
  *   the one the POS refund journal credited for that part: `customer_deposit`
  *   (intent with a booked receipt) or `gateway_clearing`.
+ * - `method`: `transfer` (paid outside the till) or `cash` (legend-7hgg2: paid
+ *   from an open shift drawer; the approver names the shift, the `cash_out`
+ *   movement is `cash_movement_id`). Both are set only on an approved cash row.
  * - The approver is never the proposer (CHECK); the proposer may reject.
  */
 export const posGatewayManualCloses = pgTable(
@@ -69,6 +73,8 @@ export const posGatewayManualCloses = pgTable(
     decidedAt: timestamp("decided_at", { withTimezone: true }),
     rejectReason: varchar("reject_reason", { length: 500 }),
     debitAccount: varchar("debit_account", { length: 20 }),
+    shiftId: uuid("shift_id"),
+    cashMovementId: uuid("cash_movement_id"),
   },
   (table) => [
     unique("pos_gateway_manual_closes_tenant_id_id_key").on(
@@ -111,6 +117,19 @@ export const posGatewayManualCloses = pgTable(
       columns: [table.tenantId, table.paymentIntentId],
       foreignColumns: [paymentIntents.tenantId, paymentIntents.id],
     }),
+    uniqueIndex("pos_gateway_manual_closes_cash_movement_once_idx")
+      .on(table.tenantId, table.cashMovementId)
+      .where(sql`${table.cashMovementId} IS NOT NULL`),
+    foreignKey({
+      name: "pos_gateway_manual_closes_shift_fk",
+      columns: [table.tenantId, table.shiftId],
+      foreignColumns: [posShifts.tenantId, posShifts.id],
+    }),
+    foreignKey({
+      name: "pos_gateway_manual_closes_cash_movement_fk",
+      columns: [table.tenantId, table.cashMovementId],
+      foreignColumns: [cashMovements.tenantId, cashMovements.id],
+    }),
     foreignKey({
       name: "pos_gateway_manual_closes_outlet_fk",
       columns: [table.tenantId, table.outletId],
@@ -120,10 +139,15 @@ export const posGatewayManualCloses = pgTable(
       "pos_gateway_manual_closes_amount_check",
       sql`${table.amountIdr} > 0`,
     ),
-    // Transfer only: cash needs a shift drawer movement (a later card).
     check(
       "pos_gateway_manual_closes_method_check",
-      sql`${table.method} = 'transfer'`,
+      sql`${table.method} IN ('transfer', 'cash')`,
+    ),
+    // legend-7hgg2: an approved cash close holds the drawer movement and the
+    // shift it left; nothing else holds either.
+    check(
+      "pos_gateway_manual_closes_cash_check",
+      sql`((${table.method} = 'cash' AND ${table.status} = 'approved') = (${table.cashMovementId} IS NOT NULL)) AND (${table.cashMovementId} IS NULL OR ${table.shiftId} IS NOT NULL) AND (${table.method} = 'cash' OR ${table.shiftId} IS NULL)`,
     ),
     check(
       "pos_gateway_manual_closes_source_check",
