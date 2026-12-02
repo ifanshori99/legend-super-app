@@ -1230,7 +1230,8 @@ async function parkFailedStop(
 /** legend-4ixab: DOIT confirmed a resume (it bills again) but the local row could
  * not follow. Never silent: the row becomes `needs_reconcile` (a CANCEL_PENDING
  * or PLAN_MISMATCH marker stays, so resume stays refused; a cancelled row stays
- * cancelled) and the supervisors get one idempotent alert. If another unresolved
+ * cancelled, and DOIT is told to cancel again) and the supervisors get one
+ * idempotent alert. If another unresolved
  * row holds the (customer, plan) slot the row keeps its status, the alert still
  * goes out. Runs in its own transaction, so the caller's failure cannot undo it. */
 async function parkConfirmedResume(
@@ -1238,12 +1239,14 @@ async function parkConfirmedResume(
   current: PaymentRecurringSubscription,
   attemptKey: string,
   now: Date,
+  deps?: RecurringDeps,
 ): Promise<void> {
   const tenantId = context.tenant.tenantId;
   const t = paymentRecurringSubscriptions;
-  await withTenant(db, context, async (tx) => {
+  const cancelled = await withTenant(db, context, async (tx) => {
+    let parked = false;
     try {
-      await tx.transaction((savepoint) =>
+      const rows = await tx.transaction((savepoint) =>
         savepoint
           .update(t)
           .set({
@@ -1257,10 +1260,20 @@ async function parkConfirmedResume(
               eq(t.id, current.id),
               ne(t.status, "cancelled"),
             ),
-          ),
+          )
+          .returning({ id: t.id }),
       );
+      parked = rows.length > 0;
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
+    }
+    let isCancelled = false;
+    if (!parked) {
+      const [row] = await tx
+        .select({ status: t.status })
+        .from(t)
+        .where(and(eq(t.tenantId, tenantId), eq(t.id, current.id)));
+      isCancelled = row?.status === "cancelled";
     }
     logger.error(
       { subscriptionId: current.id },
@@ -1276,7 +1289,32 @@ async function parkConfirmedResume(
       },
       now,
     );
+    return isCancelled;
   });
+  // A cancelled row must not stay billed: stop DOIT again (best effort, after
+  // the commit; the alert already tells the supervisors if this fails).
+  if (cancelled && current.providerSubscriptionId !== null) {
+    try {
+      const client = await clientLoader(deps)(
+        context,
+        current.outletId,
+        current.gatewayIntegrationId,
+        "stop",
+      );
+      await client.cancelSubscription(
+        current.providerSubscriptionId,
+        `cancel:${current.id}:after-resume:${attemptKey}`,
+      );
+    } catch (error) {
+      logger.error(
+        {
+          subscriptionId: current.id,
+          errName: error instanceof Error ? error.name : "unknown",
+        },
+        "Could not stop DOIT billing of a cancelled subscription after a resume",
+      );
+    }
+  }
 }
 
 /** Provider call first, then ONE locked local decision (`SELECT ... FOR
@@ -1508,6 +1546,14 @@ async function changeSubscription(
     if (action === "resume") {
       // The decision was made on this status; anything else moved it.
       if (locked.status !== current.status) {
+        // Another resume (or the sync) already put the row back in billing
+        // state: the same outcome, so success, nothing to park.
+        if (
+          ["active", "past_due", "pending_first_payment"].includes(
+            locked.status,
+          )
+        )
+          return locked;
         resumeRefusedAfterConfirm =
           "Status langganan sudah berubah. Muat ulang lalu coba lagi.";
         return locked;
@@ -1575,7 +1621,7 @@ async function changeSubscription(
     // when a new start already holds that slot: refuse, do not leak a 23505.
     // DOIT already confirmed the resume, so the row is parked and alarmed.
     if (action === "resume" && isUniqueViolation(error)) {
-      await parkConfirmedResume(context, current, key, now);
+      await parkConfirmedResume(context, current, key, now, deps);
       throw new CoreError(
         "CONFLICT",
         "Pelanggan ini sudah memiliki langganan lain yang aktif untuk paket ini. Batalkan salah satunya lebih dulu.",
@@ -1584,7 +1630,7 @@ async function changeSubscription(
     throw error;
   });
   if (resumeRefusedAfterConfirm !== null) {
-    await parkConfirmedResume(context, current, key, now);
+    await parkConfirmedResume(context, current, key, now, deps);
     throw new CoreError("CONFLICT", resumeRefusedAfterConfirm);
   }
   return result;

@@ -434,7 +434,7 @@ describe("4ixab resume racing a CANCEL_PENDING park", () => {
     expect(await alertCount()).toBe(before + 1);
   });
 
-  it("4ixab a status change after DOIT confirmed the resume: needs_reconcile, one alert, the call fails", async () => {
+  it("4ixab a row that is already back in billing state after DOIT confirmed the resume stays so: success, no park, no alert", async () => {
     flag.DOIT_RECURRING_ENABLED = true;
     const subId = await seedSubscription("paused");
     const fake = fakeResumeClient(undefined, async () => {
@@ -445,15 +445,54 @@ describe("4ixab resume racing a CANCEL_PENDING park", () => {
     });
     const before = await alertCount();
 
+    const resumed = await resumeSubscription(
+      context(),
+      subId,
+      new Date(),
+      fake.deps,
+    );
+
+    expect(resumed.status).toBe("past_due");
+    expect(fake.state.resumes).toBe(1);
+    expect(await stateOf(subId)).toEqual({ status: "past_due", reason: null });
+    expect(await alertCount()).toBe(before);
+  });
+
+  it("4ixab a cancel that won while DOIT confirmed the resume: the row stays cancelled, DOIT is told to cancel exactly once, one alert", async () => {
+    flag.DOIT_RECURRING_ENABLED = true;
+    const subId = await seedSubscription("paused");
+    const cancels: string[] = [];
+    const base = fakeResumeClient(undefined, async () => {
+      await owner.query(
+        "UPDATE payment_recurring_subscriptions SET status = 'cancelled', cancelled_at = now() WHERE id = $1",
+        [subId],
+      );
+    });
+    const deps = {
+      clientFor: async () => {
+        const client = (await base.deps.clientFor()) as unknown as Record<
+          string,
+          unknown
+        >;
+        return {
+          ...client,
+          cancelSubscription: async (id: string, key: string) => {
+            cancels.push(key);
+            return { id, plan_id: lastPlanProviderId, status: "cancelled" };
+          },
+        } as never;
+      },
+    };
+    const before = await alertCount();
+
     await expect(
-      resumeSubscription(context(), subId, new Date(), fake.deps),
+      resumeSubscription(context(), subId, new Date(), deps),
     ).rejects.toMatchObject({ code: "CONFLICT" });
 
-    expect(fake.state.resumes).toBe(1);
-    expect(await stateOf(subId)).toEqual({
-      status: "needs_reconcile",
-      reason: "RESPONSE_MISMATCH",
-    });
+    expect(base.state.resumes).toBe(1);
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0]).toContain(`cancel:${subId}:after-resume:`);
+    expect((await stateOf(subId)).status).toBe("cancelled");
     expect(await alertCount()).toBe(before + 1);
   });
 
