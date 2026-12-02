@@ -21,8 +21,14 @@ import {
   it,
   vi,
 } from "vitest";
+import { outletIdSchema } from "@starter/shared/core";
+import type { WifiPolicy } from "@starter/shared/facility";
 import { env } from "../config/env.ts";
-import { memberTenantContext, type MemberScope } from "../db/member-scope.ts";
+import {
+  memberTenantContext,
+  withMemberScope,
+  type MemberScope,
+} from "../db/member-scope.ts";
 import {
   setPaymentGateway,
   type GatewayIntent,
@@ -51,6 +57,7 @@ import {
   releaseNoShowWfcClaim,
 } from "../services/wfc-checkin.service.ts";
 import { cancelMyWfcClaim } from "../services/wfc-refund.service.ts";
+import { computeAccountQuota } from "../services/wifi-quota.service.ts";
 import { holdWfcSeat } from "../services/wfc-sale.service.ts";
 import { createWfcSeat, setWfcProduct } from "../services/wfc-seat.service.ts";
 import { seedFacility } from "./facility-entitlement-helpers.ts";
@@ -1205,5 +1212,46 @@ describe("visits", () => {
       message: expect.stringContaining("has no visit left"),
     });
     expect(await visitsOf(s.world, pass.id)).toHaveLength(2);
+  });
+});
+
+describe("a monthly visit and the Wi-Fi quota (W6)", () => {
+  it("lifts the quota to the visit's length while the pass is live, and not once its money is refunded", async () => {
+    const s = await shop();
+    const { pass, scope, intentId } = await activePass(s);
+    const visit = await bookWfcVisit(scope, pass.id, {
+      startsAt: tomorrowAt("14:00"),
+    });
+    const policy = {
+      zoneId: s.zoneId,
+      freeMinutes: 30,
+      peakFreeMinutes: 15,
+      spendPerExtraHourIdr: 30_000,
+      extraMinutes: 60,
+      tierBonusMinutes: {},
+      peakSchedule: [],
+    } as unknown as WifiPolicy;
+    const at = new Date(new Date(tomorrowAt("14:00")).getTime() + 10 * MINUTE);
+    const quota = () =>
+      withMemberScope(db, scope, (tx) =>
+        computeAccountQuota(tx, scope.context, {
+          policy,
+          outletTimeZone: WIB,
+          outletId: outletIdSchema.parse(s.world.outletA),
+          customerProfileId: scope.customerProfileId!,
+          businessDate: wibDate(1),
+          now: at,
+        }),
+      );
+    const [slot] = await q<{ minutes: number }>(
+      s.world,
+      "SELECT (extract(epoch FROM upper(slot) - lower(slot)) / 60)::int AS minutes FROM wfc_seat_reservations WHERE id = $1",
+      [visit.id],
+    );
+    expect(slot!.minutes).toBeGreaterThan(30);
+    expect((await quota()).quotaMinutes).toBe(slot!.minutes);
+
+    await providerRefundOf(s, intentId, PRICE);
+    expect((await quota()).quotaMinutes).toBe(30);
   });
 });
