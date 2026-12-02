@@ -437,15 +437,16 @@ async function seedOwnRefund(
   amount: number,
   status: "pending" | "approved" | "completed",
   fundId: string | null = null,
+  providerRef: string | null = null,
 ) {
   await owner.query(
     `INSERT INTO payment_refunds
        (id, tenant_id, outlet_id, payment_intent_id, amount_idr, reason, status,
-        requested_by, approved_by, decided_at, completed_at, payout_attempts, unallocated_fund_id)
+        requested_by, approved_by, decided_at, completed_at, payout_attempts, unallocated_fund_id, provider_ref)
      VALUES ($1, $2, $3, $4, $5, 'Pengembalian dana 1278-vbb2w', $6::varchar,
              'requester', CASE WHEN $6::varchar = 'pending' THEN NULL ELSE 'approver' END,
              CASE WHEN $6::varchar = 'pending' THEN NULL ELSE now() END,
-             CASE WHEN $6::varchar = 'completed' THEN now() END, 0, $7)`,
+             CASE WHEN $6::varchar = 'completed' THEN now() END, 0, $7, $8)`,
     [
       randomUUID(),
       seededTenantId,
@@ -454,25 +455,23 @@ async function seedOwnRefund(
       amount,
       status,
       fundId,
+      providerRef,
     ],
   );
 }
 
 /** A provider refund fact that is no echo of any refund of ours. */
-async function seedForeignFact(d: Deposit, amount: number) {
+async function seedForeignFact(
+  d: Deposit,
+  amount: number,
+  refundId: string = `rf_${randomUUID()}`,
+) {
   await owner.query(
     `INSERT INTO payment_provider_refunds
        (tenant_id, outlet_id, payment_intent_id, provider, provider_refund_id,
         provider_payment_ref, amount_idr, source, refund_id_kind)
      VALUES ($1, $2, $3, 'doit', $4, $5, $6, 'payment_webhook', 'provider')`,
-    [
-      seededTenantId,
-      outletId,
-      d.intentId,
-      `rf_${randomUUID()}`,
-      d.providerRef,
-      amount,
-    ],
+    [seededTenantId, outletId, d.intentId, refundId, d.providerRef, amount],
   );
 }
 
@@ -522,5 +521,15 @@ describe("1278 vbb2w: an open synthetic_full hold takes our live refund once", (
     await seedHold(d, 30_000);
     await seedHold(d, 30_000, { id: `${d.providerRef}:top-up` });
     expect(await effectiveCredit(d.sessionId)).toBe(DP - 30_000 - 30_000);
+  });
+
+  it("vbb2w-07 restrictive: R1 30k approved already echoed by a provider fact 30k is no part of the hold; R2 30k live, hold 70k: credit 0 (DP - 60k - 40k)", async () => {
+    const d = await openSessionDeposit();
+    const x = `rf_${randomUUID()}`;
+    await seedOwnRefund(d, 30_000, "approved", null, x);
+    await seedForeignFact(d, 30_000, x);
+    await seedOwnRefund(d, 30_000, "pending");
+    await seedHold(d, 70_000);
+    expect(await effectiveCredit(d.sessionId)).toBe(0);
   });
 });

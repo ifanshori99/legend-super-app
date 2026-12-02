@@ -33,7 +33,10 @@ import { sql, type SQL } from "drizzle-orm";
 import type { Tx } from "./permission-resolver.ts";
 import { holdFactCoveredIdrSql } from "./refund-hold-coverage.ts";
 import { HOLD_TRANSACTION_CONFLICT_REASON } from "./refund-hold-reasons.ts";
-import { providerRefundedForeignIdrSql } from "./payment-provider-refunded-foreign-sql.ts";
+import {
+  ownRefundEchoesFactSql,
+  providerRefundedForeignIdrSql,
+} from "./payment-provider-refunded-foreign-sql.ts";
 
 /** Advisory key of one DP intent's refund-vs-credit lock. */
 function depositIntentLockKey(tenantId: TenantId, intentId: string): string {
@@ -206,7 +209,11 @@ export function openReconHoldIdrSql(
       coalesce((SELECT sum(lr.amount_idr) FROM payment_refunds lr
         WHERE lr.tenant_id=${tenant} AND lr.payment_intent_id=${intent}
           AND lr.status IN ('pending','approved')
-          AND lr.unallocated_fund_id IS NULL), 0)))`;
+          AND lr.unallocated_fund_id IS NULL
+          -- a refund of ours a provider fact already echoes is counted by that
+          -- fact path, never part of what the hold carried
+          AND NOT EXISTS (SELECT 1 FROM payment_provider_refunds ep
+            WHERE ${ownRefundEchoesFactSql("lr", "ep")})), 0)))`;
 }
 
 type AllocationCredit = {
