@@ -73,7 +73,7 @@ describe("legend-647 cloud-owned data sweeps never run on the edge", () => {
       /if \(sweepsCloudOwnedData\) \{\s*try \{\s*await sweepWfcHolds\(([\s\S]*?)await sweepWfcCredits\(/,
     );
     expect(gated).not.toBeNull();
-    expect(gated![1]).not.toMatch(/\n    \}\n/);
+    expect(gated![1]).not.toMatch(/\n {4}\}\n/);
   });
 
   it("records WFC refunds only in the cloud (brief 1270 W3)", () => {
