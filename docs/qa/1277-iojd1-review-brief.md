@@ -1,0 +1,6 @@
+# Review K: legend-iojd1 (cabang fix/iojd1, worktree ../legend-fix-iojd1, commit 7eed7ac62, dasar int/rc2 0e4b6f3cd)
+
+Kartu: celah tiket fasilitas POS (laporan 1039 G5r4o; `bd show legend-iojd1`). Dasar kerja: cherry-pick cabang parkir `ws/1269-f6a` (dad72935b, ditandai "untested") + perbaikan. Diff: `git -C ../legend-fix-iojd1 diff 0e4b6f3cd..fix/iojd1`.
+Klaim: refund/void sesudah jam mulai 409; refund tiket wajib penuh baris (Rp0/Rp1 ditolak); tagihan campuran tidak bayar lebih dari item dipilih; tukar, voucher, refund ORD-09 pada baris tiket hidup ditolak; digest PIN HMAC (kunci turunan `DATA_ENCRYPTION_KEY`/`BETTER_AUTH_SECRET`, PIN lama kedaluwarsa, cetak ulang beri PIN baru). Antrean cetak edge dilewati (edge beku).
+Cek: jangan sampai rugi (tamu tidak dapat refund + tiket tetap hidup; outlet tidak kehilangan uang di tagihan campuran; tidak ada jalan lain mencabut/menghidupkan tiket: tukar, void, koreksi admin, refund manual `order-issue-manual-refund.ts`, refund WFC); jam mulai pakai jam DB; turunan kunci HMAC aman (pemisahan domain, panjang, tidak tercatat di log), perbandingan waktu-konstan; kode cherry-pick lama tidak bentrok dengan W3/W4/W11 di int/rc2; test benar-benar membuktikan.
+Tulis hasil (LULUS/GAGAL, temuan P1-P3 berkas:baris + skenario) di laporanmu maks 8 baris; CTO menyalin ke `docs/qa/1277-iojd1-review.md`.

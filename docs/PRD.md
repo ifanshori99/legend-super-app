@@ -1,16 +1,97 @@
 # PRD — Project Requirements Document
 
+## 0. Status rilis 1 (baca dulu)
+
+Bagian ini menang. Bila bagian lain di dokumen ini bertentangan dengan Bagian 0 atau dengan `docs/founder/keputusan-2026-12-08.md` (K1–K37), Bagian 0 dan keputusan 8 Des yang berlaku. Keputusan 8 Des sendiri menang atas keputusan 20 Nov dan 21 Nov (`keputusan-2026-11-20.md`, `keputusan-2026-11-21.md`).
+
+Rilis 1 adalah **cloud saja**: tablet kasir, dapur, dan perangkat lain langsung ke server cloud (K23). Kotak edge/mini PC, shower, GoFood/GrabFood/ShopeeFood, refund otomatis DOIT, SMS, dan kurir ditunda. Kodenya dibiarkan, saklarnya mati (lihat tabel saklar). Teks lama tentang hal-hal itu di bawah tetap ada sebagai rancangan sesudah rilis dan diberi penanda "Ditunda, bukan rilis 1".
+
+Status kode dibaca dari cabang `main` dan `docs/PROGRESS.md` per 8 Des 2026. Migrasi terakhir di `int/rc2` adalah 0554. Belum ada yang di-deploy ke production.
+
+### Status per fitur
+
+Status: **Jadi** (dibangun, tinggal uji di staging), **Sebagian** (apa yang kurang ditulis), **Ditunda** (alasan ditulis).
+
+| ID | Fitur | Status |
+|----|-------|--------|
+| F1 | Tenant, brand, outlet, Panel Platform | Jadi |
+| F2 | Edge node dan print agent | Ditunda: cloud saja (K23). Kode edge ada, mati lewat saklar. Cetak struk dari tablet (lihat fitur baru) |
+| F3 | Autentikasi staf dan pelanggan | Sebagian: login email dan Google butuh kredensial dari founder. WhatsApp lewat KirimDev, dinyalakan sesudah nomor produksi aktif dan bukti kepemilikan nomor jadi (K30, legend-kpg76). Tanpa SMS (K32) |
+| F4 | RBAC dan matriks approval | Jadi |
+| F5–F6 | Master menu, denah, QR meja | Jadi |
+| F7 | QR order (bayar di muka dan open bill) | Jadi. Kasir tidak menerima bayar di tempat untuk tamu QR; tamu ke kasir |
+| F8 | POS kasir dan captain order | Jadi |
+| F9 | KDS, expo, pickup | Jadi. Tanya AI di layar dapur disembunyikan (K33) |
+| F10 | Pembayaran multi-gateway | Berubah: Duitku gateway online rilis 1 (QRIS, VA, e-wallet, kartu), DOIT tetap sebagai adapter pembayaran, refund DOIT mati. Tiap metode Duitku terkunci sampai uji sandbox lulus di staging; kartu kredit terkunci sampai prosedur chargeback dan jurnalnya ada (K26). QRIS jalan lebih dulu |
+| F10a | EDC otomatis (ECR) | Sebagian: lewat aplikasi Android "Legend EDC Bridge" di tablet kasir plus agen cloud, bukan edge. Dinyalakan per bank setelah spesifikasi ECR, terminal uji, dan uji lapangan ada (K24). Bila belum siap di hari buka, outlet buka dengan EDC manual yang sudah jadi |
+| F11 | Pajak dan service charge | Jadi. PBJT 10% |
+| F12 | Notifikasi | Sebagian: WhatsApp lewat KirimDev dan email; kredensial menunggu founder. Tanpa SMS (K32) |
+| F13–F15 | Inventori, resep, purchasing | Jadi |
+| F16 | Akuntansi | Sebagian: laporan keuangan, absensi, gaji, dan kinerja dari katalog 105 wajib berisi data asli di rilis 1 (K22); selama belum tersambung tampil "Segera hadir". Laporan lain sesudah rilis. Jurnal pendapatan kursi WFC mengikuti K17 |
+| F17 | Loyalty | Jadi. Poin per badan usaha |
+| F18 | CRM, promo, voucher, ulasan | Jadi. Semua voucher maaf wajib disetujui atasan (K14) |
+| F19 | Reservasi, DP, waitlist | Sebagian: reservasi meja umum disembunyikan di rilis 1 (K25). Pemesanan kursi WFC tetap tampil |
+| F20 | GoFood, GrabFood, ShopeeFood | Ditunda: akun mitra belum siap (K29). Adapter ada dan mati |
+| F21 | Website publik | Jadi |
+| F22–F23 | Akses fasilitas, hak akses, langganan | Ditunda untuk shower (K28): server menolak penjualan shower. Modul fasilitas dan WFC jalan |
+| F24–F30 | HRIS, absensi, payroll, ESS | Sebagian: PPh21 menunggu uji dry-run di staging; aturan karyawan harian yang diangkat tetap mengikuti K19 |
+| F28 | Pencairan payroll | Berubah: Duitku dan transfer manual. DOIT payout ditunda sampai DOIT konfirmasi tertulis |
+| F31–F34 | Dashboard owner, shareholder, manajemen, bagi hasil | Jadi |
+| F35–F37 | Tanya AI, MCP, tata kelola | Sebagian: Tanya AI back office ikut rilis. Di layar dapur dan menu fasilitas perangkat bersama disembunyikan (K33). Harga oleh AI sesudah rilis (K34) |
+| F38 | Wi-Fi tamu | Sebagian: portal dan kebijakan jadi. Agen Wi-Fi di edge ditunda |
+| F39 | Kebijakan WFC | Berubah: berbayar di rilis 1 (day pass, kursi, bulanan, kredit makan/minum). Penjualan mati sampai Owner mengisi angka bisnis di layar konfigurasi (K1, K2). UI W8/W9/W12 dibangun tanpa mockup terpisah (K37) |
+| F40 | Order pacing | Jadi |
+| F41 | Pemulihan pesanan | Jadi |
+| F42 | Sarapan keluar shower | Ditunda: shower ditunda (K28) |
+| F43–F44 | Open bill, e-receipt, nomor struk tanpa celah | Jadi. Nomor struk offline memakai seri awalan per perangkat |
+| F45 | Operasional harian | Jadi |
+| F46 | Whitelabel | Jadi |
+| F47, F50–F53 | Self-order kiosk, central kitchen, paket penjualan platform, onboarding self-service | Ditunda: pascarilis (P1/P2) seperti semula |
+| F48 | Duitku | Berubah: masuk rilis 1 (lihat F10). Biaya layanan ke tamu terkunci sampai uji sandbox dan cek perjanjian merchant (K21) |
+| F49 | DOIT sub-merchant | Ditunda: pascarilis |
+| Baru | POS offline di tablet | Jadi. Kasir offline hanya menerima tunai dan EDC manual; antrean di IndexedDB, dikirim ulang saat online. Poin, voucher, DP, dan QRIS hanya saat online (K27) |
+| Baru | Cetak struk dari tablet | Sebagian: RawBT/ESC-POS dari cloud, cadangan `window.print`. Cek bahwa kartu printer P1–P3 sudah masuk |
+| Baru | Aplikasi EDC Bridge Android | Sebagian: kode di `apps/edc-bridge-android`. Kurang: cadangan kunci rilis APK di 2 tempat dan uji lapangan dengan terminal asli |
+| Baru | Biaya layanan pembayaran (Biaya layanan) | Jadi, terkunci: baris terpisah di struk, di luar dasar PBJT dan bagi hasil, tanpa PPN (K20). Kanal yang biayanya melebihi biaya yang dibayar tamu dikunci otomatis (K13). Menyala setelah K21 dicek |
+| Baru | Monitoring Sentry | Jadi: DSN api dan web diisi saat deploy; `deploy/monitoring/check.mjs` |
+| Baru | Refund manual finance | Jadi: layar refund manual (kartu 1259). Bukti transfer wajib, dua orang berbeda (K16) |
+| Baru | Tutup buku dengan alasan | Jadi: tutup periode memakai alasan tertulis (kartu 1263) |
+
+### Saklar
+
+Semua saklar bawaannya mati atau kosong. Sebagian besar dibaca di kode service, bukan di `apps/api/src/config/env.ts`. Nama dan contoh isi ada di `deploy/single-vm/runtime.env.example` dan `docs/release/production-credentials-checklist.md`.
+
+| Saklar | Mati karena | Yang menyalakan |
+|--------|-------------|-----------------|
+| `EDGE_MODE`, `EDGE_NODES_ENABLED`, `EDGE_FAILOVER_ENABLED`, `EDC_AGENT_ENABLED` | Cloud saja (K23). `deploy.sh` menolak jalan bila ada yang menyala | Founder memutuskan membuka lagi mini PC; kartu edge di-`bd undefer` |
+| `DOIT_REFUNDS_ENABLED`, `DOIT_RECURRING_ENABLED` | Refund DOIT dan langganan DOIT mati (K31) | Founder saja, sesudah konfirmasi tertulis DOIT dan uji sandbox |
+| `DUITKU_ENABLED_METHODS` (VA dan e-wallet kosong) | Tiap metode terkunci sampai uji sandbox lulus di staging (K26) | Uji sandbox lulus di staging, lalu gerbang founder |
+| `DUITKU_GUEST_FEE_METHODS` (kosong) | Belum ada bukti sandbox soal biaya; perjanjian merchant belum dicek (K21) | Uji sandbox lulus, baris biaya layanan di kasir selesai, founder mengecek perjanjian |
+| `WFC_SALES_ENABLED` dan angka bisnis WFC | Tanpa angka bawaan di kode (K1) | Owner mengisi konfigurasi WFC di back office |
+| Tipe fasilitas shower | Ditunda (K28); server menolak penjualan | Founder membuka lagi shower |
+| Kanal GoFood, GrabFood, ShopeeFood | Akun mitra belum ada (K29) | Persetujuan mitra, lalu aktivasi adapter |
+| EDC otomatis per bank | Butuh spesifikasi ECR, terminal uji, uji lapangan (K24) | Ketiganya lulus untuk bank itu; bila tidak, EDC manual |
+| `NOTIFICATION_WHATSAPP_PROVIDER` dan `KIRIM_*` | Kredensial KirimDev belum ada (K30) | Kredensial diketik di server saat deploy |
+
+Tampilan yang disembunyikan di rilis 1: reservasi meja umum (K25), Tanya AI di layar dapur, menu fasilitas di perangkat bersama (K33).
+
+### Tugas founder sebelum rilis
+
+Daftar lengkap ada di `docs/founder/keputusan-2026-12-08.md` bagian F: VPS dan domain; kredensial production (DOIT, Duitku, KirimDev, email pengirim, Sentry, S3) diketik langsung ke server; spesifikasi ECR dan terminal uji dari bank beserta contoh CSV settlement; cadangan kunci rilis APK EDC Bridge di 2 tempat; angka bisnis WFC; cek perjanjian merchant Duitku; lihat UI di staging sekali lalu setuju merge ke `main` dan deploy.
+
+---
+
 ## 1. Overview
 
 **Nama Proyek:** Legend Super App — Sistem Operasional Terpadu untuk Cafe Legend
 
-**Versi Dokumen:** 1.8 · 9 November 2026 · Akses support read-write memerlukan persetujuan owner tenant (F4, TEN-04, Q37/Q38). Arsitektur dibuat general untuk dijual ke cafe lain: Design System Platform dua lapis (Base Theme dan Tenant Theme), aturan tanpa kode khusus tenant, whitelabel, kamus istilah, dan template tenant dari konfigurasi Legend; memuat keputusan final D1–D44 dan register risiko R01–R27.
+**Versi Dokumen:** 2.0 · 8 Desember 2026 · Satu dokumen yang benar untuk rilis 1, ditulis untuk engineer yang baru masuk. Perubahan dari v1.8 (9 November 2026): rilis 1 cloud saja tanpa edge node; Duitku masuk rilis 1 sebagai gateway online; WFC berbayar masuk rilis 1; shower, edge/mini PC, GoFood/GrabFood/ShopeeFood, refund otomatis DOIT, SMS, dan kurir ditunda; WhatsApp lewat KirimDev (bukan WhatsApp Cloud API); fitur baru POS offline di tablet, cetak dari tablet, EDC Bridge Android, biaya layanan pembayaran, monitoring Sentry, refund manual finance, dan tutup buku dengan alasan; ditambah Bagian 0 dan keputusan final K1–K37 (8 Des). Isi v1.8: akses support read-write memerlukan persetujuan owner tenant (F4, TEN-04, Q37/Q38); arsitektur general untuk dijual ke cafe lain (Design System Platform dua lapis, aturan tanpa kode khusus tenant, whitelabel, kamus istilah, template tenant); keputusan final D1–D44 dan register risiko R01–R27.
 
 **Pemilik Platform:** PT Sultan Solusi Nusantara. Cafe Legend (selanjutnya Legend) adalah tenant pertama dan untuk sementara juga dioperasikan oleh PT Sultan Solusi Nusantara. Operator cafe atau restoran lain dapat memakai platform yang sama sebagai tenant berbayar (whitelabel).
 
-**Target Rilis:** 25 Desember 2026, bertepatan dengan pembukaan Cafe Legend untuk umum. Mockup selesai dan disetujui paling lambat 2 November 2026.
+**Target Rilis:** 25 Desember 2026, bertepatan dengan pembukaan Cafe Legend untuk umum. Tanggal ini tetap, dan bergantung pada VPS dan domain dari founder. Layar yang belum punya mockup dibangun mengikuti design system yang ada (K37).
 
-**Profil Tenant Pertama:** Cafe Legend di Kota Bandung dengan kapasitas 250–300 seat, shower room 4 bilik (2 area pria dan 2 area wanita, terpisah), minimal 30 karyawan, dan minimal 4 pemegang saham.
+**Profil Tenant Pertama:** Cafe Legend di Kota Bandung dengan kapasitas 250–300 seat, minimal 30 karyawan, dan minimal 4 pemegang saham. Shower room 4 bilik (2 area pria dan 2 area wanita, terpisah) direncanakan tetapi ditunda dari rilis 1 (K28).
 
 ### Masalah yang Diselesaikan
 Cafe berkapasitas 250–300 seat menghadapi tekanan operasional yang jauh lebih besar dibanding cafe biasa: puluhan meja aktif bersamaan, beberapa stasiun produksi, puluhan karyawan bergiliran, dan beberapa pemegang saham yang berhak atas laporan transparan. Tanpa sistem yang tepat sejak hari pertama:
@@ -32,10 +113,10 @@ Cafe berkapasitas 250–300 seat menghadapi tekanan operasional yang jauh lebih 
 Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan enam wajah, yaitu **Pelanggan** (QR order, member, reservasi, akses fasilitas), **Operasional Depan** (POS, waiter, kasir), **Dapur** (KDS dan expo), **Manajemen** (back office ERP, HRIS, CRM), **Owner dan Shareholder** (dashboard dan Tanya AI), serta **Karyawan** (HRIS self-service), ditambah **Panel Platform** untuk Super Admin dan **MCP Server** untuk integrasi agentic. Untuk Cafe Legend, platform ini bertujuan agar:
 1. **Pelanggan memesan dan membayar dari meja** melalui ponsel tanpa memasang aplikasi, dengan pesanan langsung sampai ke stasiun yang tepat.
 2. **Dapur bekerja tertib dan terukur** dengan KDS per stasiun, expo untuk runner, dan analisis serving time.
-3. **Operasional tetap berjalan saat internet putus** melalui edge node di outlet.
+3. **Operasional tetap berjalan saat internet putus** secara terbatas: kasir di tablet tetap menerima tunai dan EDC manual, lalu mengirim ulang saat online (rilis 1, cloud saja). Edge node di outlet ditunda.
 4. **Setiap rupiah dan setiap gram tercatat** dari pembelian, produksi, penjualan, hingga jurnal akuntansi.
 5. **Pelanggan kembali lagi** melalui program loyalty, CRM, dan reservasi yang terintegrasi.
-6. **Shower room menjadi alasan datang di pagi hari** dengan pemesanan, pembayaran, dan akses pintu melalui ponsel, baik sekali pakai, paket sarapan, benefit belanja, maupun langganan bulanan.
+6. **Shower room menjadi alasan datang di pagi hari** dengan pemesanan, pembayaran, dan akses pintu melalui ponsel, baik sekali pakai, paket sarapan, benefit belanja, maupun langganan bulanan. *(Ditunda, bukan rilis 1: shower ditunda, K28. Di rilis 1 modul fasilitas dipakai untuk WFC.)*
 7. **Karyawan dikelola dari satu tempat** dengan HRIS setara Talenta, dapat diakses sebagai PWA di ponsel.
 8. **Owner dan pemegang saham memahami kondisi bisnis kapan pun** melalui dashboard mobile-first dan Tanya AI.
 9. **Sistem siap agentic** melalui MCP Server yang kapabilitasnya mengikuti role.
@@ -50,7 +131,7 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
 | U3 | Waktu dari scan QR hingga pesanan terkirim | Median ≤ 3 menit | Event sesi meja |
 | U4 | Transaksi yang terhubung ke member | ≥ 40% transaksi dalam 90 hari | Transaksi dengan `customer_profile_id` |
 | U5 | Repeat visit member | ≥ 30% member bertransaksi ≥ 2 kali dalam 60 hari | Ledger poin dan transaksi |
-| U6 | Ketersediaan operasional outlet | POS, KDS, dan cetak berjalan ≥ 99,9% jam buka, termasuk saat internet putus | Monitoring edge node |
+| U6 | Ketersediaan operasional outlet | POS, KDS, dan cetak berjalan ≥ 99,9% jam buka; saat internet putus, kasir tablet tetap menerima tunai dan EDC manual (rilis 1, cloud saja) | Monitoring cloud (Sentry, `deploy/monitoring/check.mjs`) dan antrean offline tablet |
 | U7 | Selisih stok opname | ≤ 1,5% dari nilai persediaan per bulan | Laporan stok opname |
 | U8 | Selisih food cost teoretis dan aktual | ≤ 2 poin persentase per bulan | Laporan HPP |
 | U9 | Selisih kas tutup shift | 100% shift ditutup; setiap selisih memiliki penjelasan dan persetujuan | Laporan tutup shift |
@@ -60,16 +141,16 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
 | U13 | Adopsi Tanya AI | ≥ 70% pengguna role manajemen dan owner memakai minimal sekali per minggu pada bulan kedua | Event AI agregat |
 | U14 | Biaya notifikasi | ≥ 90% notifikasi melalui kanal gratis; biaya WhatsApp dan AI tidak melebihi plafon | Laporan biaya per kanal |
 | U15 | Kebocoran data, termasuk lintas tenant dan lintas role | Nol pada rangkaian uji di CI | Uji keamanan otomatis |
-| U16 | Utilisasi shower room | ≥ 50% slot terisi pada jam operasional default dalam 60 hari | Tiket akses per slot |
-| U17 | Konversi pengguna shower ke F&B | ≥ 60% sesi shower disertai pembelian F&B pada hari yang sama | Tiket akses dan transaksi pelanggan yang sama |
-| U18 | Keandalan akses pintu | ≥ 99,5% tiket sah berhasil membuka pintu pada percobaan pertama, termasuk saat internet putus | Log akses smart lock |
+| U16 | Utilisasi shower room *(ditunda, bukan rilis 1: K28)* | ≥ 50% slot terisi pada jam operasional default dalam 60 hari | Tiket akses per slot |
+| U17 | Konversi pengguna shower ke F&B *(ditunda, bukan rilis 1: K28)* | ≥ 60% sesi shower disertai pembelian F&B pada hari yang sama | Tiket akses dan transaksi pelanggan yang sama |
+| U18 | Keandalan akses pintu *(ditunda, bukan rilis 1: K28)* | ≥ 99,5% tiket sah berhasil membuka pintu pada percobaan pertama, termasuk saat internet putus | Log akses smart lock |
 | U19 | Omzet per kursi di Zona WFC | RevPASH Zona WFC pada jam ramai tidak lebih rendah dari zona reguler | Lapisan metrik per zona dan per jam |
 | U20 | Item gagal setelah dibayar | ≤ 0,2% dari seluruh item terjual | Catatan pemulihan pesanan |
 | U21 | Kepatuhan checklist operasional | ≥ 98% checklist selesai tepat waktu | Data checklist |
 
 ### Prinsip Produk
 - **Semua jadi satu** — pelanggan, operasional, dapur, back office, HRIS, dashboard, dan MCP berada dalam satu codebase dan satu sumber data per tenant.
-- **Offline-first di outlet** — kasir, dapur, dan cetak tidak boleh berhenti hanya karena internet putus.
+- **Offline terbatas di tablet kasir (rilis 1)** — kasir tetap bisa menerima tunai dan EDC manual saat internet putus; antrean lokal dikirim ulang saat online (K27). Offline-first penuh lewat edge node ditunda.
 - **Mobile-first untuk pelanggan, owner, shareholder, dan karyawan** — mayoritas akses berasal dari ponsel; dashboard manajemen tetap optimal di desktop.
 - **General sejak awal, dikonfigurasi untuk Legend** — seluruh kebutuhan Cafe Legend dipenuhi melalui pengaturan tenant, tidak pernah melalui kode yang hanya berlaku untuk satu tenant, sehingga platform siap dijual ke cafe lain tanpa dibongkar ulang.
 - **Dapat dikonfigurasi, bukan di-hardcode** — role, pajak, service charge, mode bayar, tanggal gajian, komponen gaji, porsi bagi hasil, loyalty, gateway pembayaran, dan modul aktif diatur dari panel.
@@ -87,29 +168,29 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
 | No | Kebutuhan | Keterangan |
 |----|-----------|------------|
 | F1 | Multi-tenant dengan hierarki tenant → brand → outlet dan Panel Platform | WS-01 · P0. Feature flag, kuota, plafon biaya, support access |
-| F2 | Edge node per outlet dengan mode offline-first dan print agent | WS-02 · P0 |
-| F3 | Autentikasi staf (login web, PIN perangkat, MFA manajemen) dan pelanggan (email, Google OAuth, WhatsApp reverse OTP) | WS-01 · P0. Nomor WhatsApp terverifikasi menjadi kunci identitas pelanggan |
+| F2 | Edge node per outlet dengan mode offline-first dan print agent | WS-02 · *Ditunda, bukan rilis 1* (cloud saja, K23). Rilis 1: kasir offline di tablet dan cetak dari tablet |
+| F3 | Autentikasi staf (login web, PIN perangkat, MFA manajemen) dan pelanggan (email, Google OAuth, WhatsApp reverse OTP lewat KirimDev) | WS-01 · P0. Nomor WhatsApp terverifikasi menjadi kunci identitas pelanggan. Login pelanggan: email dulu, WhatsApp menyusul (K30) |
 | F4 | RBAC, struktur organisasi, dan matriks approval yang diatur dari panel | WS-01 · P0 |
 | F5 | Master menu, varian, modifier, paket, harga per kanal, dan routing stasiun | WS-03 · P0 |
 | F6 | Denah multizona, meja, dan QR meja | WS-03 · P0 |
 | F7 | QR order pelanggan dengan sesi meja dinamis, split bill, panggil waiter, dan minta tagihan | WS-03 · P0. Mode bayar di muka (default) dan open bill per zona |
 | F8 | POS kasir dan captain order waiter | WS-04 · P0. Hold & fire, void dan diskon berpersetujuan, tutup shift |
 | F9 | KDS per stasiun, expo, dan pickup display | WS-04 · P0 |
-| F10 | Orkestrasi pembayaran melalui adapter multi-gateway, dengan DOIT sebagai satu-satunya gateway online saat rilis, ditambah tunai | WS-05 · P0. Integrasi Duitku menyusul pada P1 |
-| F10a | Integrasi EDC multi-bank melalui ECR untuk kartu debit, kartu kredit, dan QRIS di kasir, tanpa input nominal ulang | WS-05 dan WS-02 · P0 |
+| F10 | Orkestrasi pembayaran melalui adapter multi-gateway: Duitku sebagai gateway online rilis 1 (QRIS, VA, e-wallet, kartu), DOIT sebagai adapter pembayaran (refund dan langganan DOIT mati), ditambah tunai | WS-05 · P0. Tiap metode Duitku terkunci sampai uji sandbox lulus (K26) |
+| F10a | Integrasi EDC multi-bank melalui ECR untuk kartu debit, kartu kredit, dan QRIS di kasir, tanpa input nominal ulang | WS-05 · P0. Lewat aplikasi Android "Legend EDC Bridge" di tablet kasir dan agen cloud, bukan edge. Dinyalakan per bank (K24); EDC manual tetap cadangan |
 | F11 | Pajak dan service charge yang dapat dikonfigurasi, termasuk aturan pajak per item | WS-05 · P0. Default PBJT Kota Bandung 10% |
-| F12 | Notifikasi multikanal hemat biaya | WS-05 · P0 |
+| F12 | Notifikasi multikanal hemat biaya | WS-05 · P0. Kanal: web push, email, WhatsApp lewat KirimDev. Tanpa SMS dan tanpa kurir (K32) |
 | F13 | Inventori multilokasi, stok real-time, stok opname, dan waste | WS-06 · P0 |
 | F14 | Resep bertingkat, produksi semi-finished, HPP, dan menu engineering | WS-06 · P0 |
 | F15 | Purchasing dan supplier (PR → PO → GRN → invoice → pembayaran) | WS-06 · P0 |
 | F16 | Akuntansi dan keuangan dengan jurnal otomatis, rekonsiliasi, aset, anggaran, dan pelaporan pajak | WS-07 · P0 |
 | F17 | Loyalty: poin, tier, mission, reward, ulang tahun, dan referral | WS-08 · P0 |
 | F18 | CRM, segmentasi, promo engine, voucher, kampanye, dan ulasan | WS-08 · P0 |
-| F19 | Reservasi dengan DP, private room, dan waitlist | WS-08 · P0 |
-| F20 | Integrasi GoFood, GrabFood, dan ShopeeFood | WS-08 · P0 arsitektur dan adapter; aktivasi mengikuti persetujuan mitra |
+| F19 | Reservasi dengan DP, private room, dan waitlist | WS-08 · P0. Reservasi meja umum disembunyikan di rilis 1 (K25); pemesanan kursi WFC tetap tampil |
+| F20 | Integrasi GoFood, GrabFood, dan ShopeeFood | WS-08 · *Ditunda, bukan rilis 1* (K29). Adapter ada dan mati; aktivasi mengikuti persetujuan mitra |
 | F21 | Website publik Legend (beranda, menu, reservasi, pendaftaran member) | WS-08 · P0 |
-| F22 | Akses Fasilitas: pemesanan shower room, tiket QR dan PIN, smart lock yang tetap berfungsi offline, dan siklus kebersihan bilik | WS-09 · P0. Modul generik untuk fasilitas lain |
-| F23 | Hak akses fasilitas: sekali bayar, paket menu, minimum belanja, benefit tier, dan langganan bulanan, beserta add-on opsional | WS-09 · P0 |
+| F22 | Akses Fasilitas: pemesanan shower room, tiket QR dan PIN, smart lock yang tetap berfungsi offline, dan siklus kebersihan bilik | WS-09 · Shower *ditunda, bukan rilis 1* (K28; server menolak penjualan shower). Modul generik tetap dipakai untuk WFC |
+| F23 | Hak akses fasilitas: sekali bayar, paket menu, minimum belanja, benefit tier, dan langganan bulanan, beserta add-on opsional | WS-09 · Untuk shower *ditunda, bukan rilis 1*. WFC tidak memakai tiket akses; lihat F39 |
 | F24 | Data karyawan, kontrak, organisasi, onboarding, dan offboarding | WS-10 · P0 |
 | F25 | Absensi selfie dengan geofence dan pengikatan perangkat | WS-10 · P0 |
 | F26 | Penjadwalan shift berbasis prediksi keramaian dan tukar shift | WS-10 · P0 |
@@ -124,18 +205,18 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
 | F35 | Tanya AI per role (owner, shareholder, manajemen, karyawan) | WS-12 · P0 |
 | F36 | MCP Server dengan kapabilitas per role dan aksi berpersetujuan | WS-12 · P0 |
 | F37 | Tata kelola AI dan MCP | WS-12 · P0. Berlaku untuk seluruh fitur AI sejak awal |
-| F38 | Wi-Fi tamu terintegrasi dengan captive portal dan login WhatsApp | WS-02 dan WS-09 · P0 |
-| F39 | Kebijakan WFC: zonasi, Wi-Fi berbasis belanja, jam ramai, minimum spend per jam, day pass, reservasi kursi, dan langganan WFC | WS-09 · P0 |
+| F38 | Wi-Fi tamu terintegrasi dengan captive portal dan login WhatsApp | WS-09 · P0. Agen Wi-Fi di edge ditunda |
+| F39 | Kebijakan WFC: zonasi, Wi-Fi berbasis belanja, jam ramai, minimum spend per jam, day pass, reservasi kursi, dan pass bulanan, berbayar dan dijual online lewat QR di HP (Duitku), dengan kredit makan/minum | WS-09 · P0. Penjualan mati sampai Owner mengisi angka bisnis (K1, K2); kasir tidak menerima tunai/EDC untuk WFC (K12) |
 | F40 | Order pacing dan estimasi waktu saji real-time | WS-04 · P0 |
 | F41 | Pemulihan pesanan: item gagal setelah dibayar, remake, comp, dan voucher permintaan maaf | WS-03 dan WS-04 · P0 |
-| F42 | Sarapan siap saat keluar shower | WS-09 · P0 |
+| F42 | Sarapan siap saat keluar shower | WS-09 · *Ditunda, bukan rilis 1* (shower, K28) |
 | F43 | Kontrol open bill, menu cetak otomatis, serta e-receipt dan kuitansi | WS-03 dan WS-04 · P0 |
 | F44 | Nomor struk berurutan tanpa celah dan pencatatan setoran kas ke bank | WS-04 dan WS-07 · P0 |
 | F45 | Operasional harian: checklist, log keamanan pangan, label prep, daftar prep, perawatan peralatan, dan serah terima shift | WS-14 · P0 |
 | F46 | Kesiapan whitelabel: tanpa kode khusus tenant, Design System Platform dua lapis, teks dan brand dari konfigurasi tenant, kamus istilah, serta ekspor dan impor konfigurasi sebagai template tenant | WS-00 dan WS-01 · P0 |
 | F47 | Self-order kiosk, pre-order pickup online, dan menu bahasa Inggris | Pascarilis · P1 |
-| F48 | Integrasi Duitku (kartu kredit, e-wallet langsung, paylater) dan pencairan payroll otomatis | Pascarilis · P1 |
-| F49 | DOIT Platform (sub-merchant) untuk settlement per tenant dan komisi platform | Pascarilis · P1 |
+| F48 | Integrasi Duitku (kartu kredit, e-wallet langsung, paylater) dan pencairan payroll otomatis | Dipindah ke rilis 1 untuk QRIS, VA, e-wallet, kartu, dan pencairan payroll (K26). Paylater tetap pascarilis. Kartu kredit terkunci sampai prosedur chargeback ada |
+| F49 | DOIT Platform (sub-merchant) untuk settlement per tenant dan komisi platform | Pascarilis · P1 (ditunda) |
 | F50 | Central kitchen dan manajemen multi-outlet lanjutan | Pascarilis · P1 |
 | F51 | E-voucher hadiah, tip digital, sensor suhu otomatis, serta lost & found, insiden, dan K3 | Pascarilis · P1 |
 | F52 | Theme Kit self-service, template tenant tambahan, editor kamus istilah, label "powered by", tenant demo, dan billing langganan | Pascarilis · P1 |
@@ -149,18 +230,18 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
   - Pelanggan dapat memesan shower dan menerima tiket akses dalam ≤ 2 menit setelah scan, termasuk login dan pembayaran.
   - Pelanggan dapat tersambung ke Wi-Fi tamu dalam ≤ 30 detik setelah login.
   - Teks dasar 16 px, target sentuh minimal 44 × 44 px, dan setiap pesan error disertai petunjuk perbaikan.
-- **Kapasitas puncak (desain per outlet):** 300 perangkat pelanggan bersamaan, 150 sesi meja aktif, 600 item pesanan per jam, 40 perangkat staf, 4 bilik shower dengan hingga 8 sesi per jam, serta Wi-Fi tamu untuk 300 perangkat bersamaan. Mode shared harus mampu menampung minimal 50 outlet tanpa perubahan arsitektur.
+- **Kapasitas puncak (desain per outlet):** 300 perangkat pelanggan bersamaan, 150 sesi meja aktif, 600 item pesanan per jam, 40 perangkat staf, serta Wi-Fi tamu untuk 300 perangkat bersamaan. (Rancangan shower, ditunda: 4 bilik dengan hingga 8 sesi per jam.) Rilis 1 berjalan di satu VPS 4 vCPU/8 GB; beban diuji pada ukuran itu (kartu legend-hnxp2). Mode shared harus mampu menampung minimal 50 outlet tanpa perubahan arsitektur.
 - **Kinerja:**
   - Halaman menu QR memiliki LCP ≤ 2,5 detik di jaringan 4G (p75).
-  - Pesanan tampil di KDS ≤ 2 detik setelah dikirim, baik dalam kondisi online maupun offline di jaringan outlet.
-  - Simpan transaksi POS ≤ 1 detik ke edge node.
+  - Pesanan tampil di KDS ≤ 2 detik setelah dikirim (rilis 1: perangkat terhubung ke cloud; KDS via jaringan outlet saja ditunda bersama edge).
+  - Simpan transaksi POS ≤ 1 detik ke server cloud saat online; saat offline, ke antrean lokal tablet.
   - Dashboard owner p95 ≤ 3 detik.
   - Jawaban Tanya AI p95 ≤ 10 detik.
-- **Offline-first:**
-  - Bila internet putus, POS, captain order, KDS, expo, cetak, pembayaran tunai, dan EDC tetap berjalan melalui edge node. EDC terhubung ke bank melalui jaringannya sendiri, sedangkan ECR hanya memakai jaringan lokal outlet, sehingga kartu dan QRIS melalui EDC tetap dapat diproses saat internet cafe putus, selama jaringan EDC tersedia.
-  - Smart lock shower room tetap menerima tiket sah yang sudah terbit, dan staf tetap dapat menerbitkan tiket di POS untuk pembayaran tunai atau EDC selama internet putus.
-  - Data tersinkron otomatis tanpa duplikasi saat koneksi pulih.
-  - QR order pelanggan dan pembayaran QRIS memerlukan internet; jaringan outlet memakai dual WAN (fiber dan 4G) untuk memperkecil risiko.
+- **Offline (rilis 1, cloud saja, K27):**
+  - Bila internet putus, kasir di tablet tetap menerima tunai dan EDC manual (nomor referensi diketik, PIN supervisor). Transaksi masuk antrean lokal di tablet (IndexedDB) dan dikirim ulang otomatis saat online, tanpa duplikasi.
+  - Poin, voucher, DP, dan QRIS hanya saat online. QR order pelanggan dan pembayaran QRIS memerlukan internet; jaringan outlet memakai dual WAN (fiber dan 4G) untuk memperkecil risiko.
+  - KDS dan expo memerlukan koneksi ke cloud; struk dicetak dari tablet.
+  - > **Ditunda, bukan rilis 1** (edge node, K23; rancangan sesudah rilis): POS, captain order, KDS, expo, cetak, pembayaran tunai, dan EDC tetap berjalan penuh melalui edge node saat internet putus. EDC terhubung ke bank melalui jaringannya sendiri, sedangkan ECR hanya memakai jaringan lokal outlet, sehingga kartu dan QRIS melalui EDC tetap dapat diproses selama jaringan EDC tersedia. Smart lock shower tetap menerima tiket sah yang sudah terbit, dan staf tetap dapat menerbitkan tiket di POS untuk pembayaran tunai atau EDC.
 - **Perangkat dan browser:**
   - Responsif dari 360 px hingga ≥ 1440 px.
   - Diuji di Chrome Android, Safari iOS, serta Chrome, Edge, Safari, dan Firefox desktop versi terbaru dan satu versi sebelumnya.
@@ -200,16 +281,16 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
   - Input minimum, output sebagai saran, dan aksi selalu melalui approval.
   - Plafon biaya bulanan per tenant, kill switch per fitur, evaluasi sebelum rilis, dan audit log lengkap.
 - **Ketersediaan dan pemulihan:**
-  - Cloud: target uptime 99,9% per bulan, WAL archiving untuk point-in-time recovery (RPO ≤ 5 menit), backup di lokasi berbeda, dan RTO 4 jam.
-  - Edge node: snapshot lokal setiap 15 menit dan sinkron berkelanjutan ke cloud, dengan unit cadangan (standby) yang dapat diaktifkan ≤ 15 menit.
-  - Uji restore sebelum rilis dan setiap kuartal.
+  - Cloud: target uptime 99,9% per bulan, WAL archiving untuk point-in-time recovery (RPO ≤ 5 menit), backup di lokasi berbeda, dan RTO 4 jam. Rilis 1: pgBackRest ke dua tempat terenkripsi, yaitu penyimpanan S3 di penyedia VPS dan satu tempat lain di luar penyedia itu (K36).
+  - > **Ditunda, bukan rilis 1** (edge node, K23): snapshot lokal edge setiap 15 menit dan sinkron berkelanjutan ke cloud, dengan unit cadangan (standby) yang dapat diaktifkan ≤ 15 menit.
+  - Latihan pemulihan wajib sebelum buka (K36), dan diulang setiap kuartal. Latihan sebelumnya baru memakai folder lokal; ulangi di VPS.
 - **Portabilitas dan modularitas:**
   - Seluruh layanan berjalan melalui Docker, baik mode dedicated maupun shared.
   - Penyedia eksternal (gateway pembayaran, WhatsApp, email, AI, ojek online) diakses melalui adapter.
   - Setiap modul dapat dimatikan per tenant melalui feature flag.
 - **Observabilitas:**
   - Structured log tanpa data pribadi.
-  - Monitoring cloud dan edge node, termasuk heartbeat setiap perangkat KDS, printer, POS, dan smart lock (termasuk level baterai).
+  - Monitoring cloud lewat Sentry (DSN api dan web) dan `deploy/monitoring/check.mjs`. Heartbeat perangkat KDS, printer, POS, dan smart lock (termasuk level baterai) lewat edge node ditunda bersama edge.
   - Alert untuk kegagalan webhook, sinkronisasi, cetak, dan pembayaran.
   - Dashboard biaya AI, WhatsApp, dan gateway per tenant.
 - **Biaya operasional:** WhatsApp template dan balasan WhatsApp nonaktif secara default. Fitur berbiaya variabel memiliki plafon bulanan per tenant dan berhenti otomatis saat plafon tercapai.
@@ -218,18 +299,18 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
 - **Template:** proyek dibangun di atas template **"Starter Monorepo" v0.1.0 (NgodingPakeAI)**, dengan memakai ulang modul yang sudah dibangun pada proyek 119connect di https://github.com/ifanshori99/119connect-portal-alumni (lihat Bagian 7).
 - **Stack dikunci:** **Frontend TanStack, Backend Node.js, Database PostgreSQL, Deployment Docker**. Edge node, realtime, antrean job, pencarian, vektor, dan MCP dipenuhi di dalam stack ini.
 - **SSR:** halaman publik dan menu QR wajib SSR agar cepat di ponsel dan dapat diindeks mesin pencari.
-- **Mode deployment:** satu codebase mendukung mode dedicated dan shared. Legend berjalan di deployment shared milik PT Sultan Solusi Nusantara di region Jakarta, ditambah edge node di outlet.
-- **WhatsApp:** memakai WhatsApp Business Platform (Cloud API) resmi. Setiap tenant dapat memakai nomor dan display name sendiri; Legend memakai nomor khusus dengan display name "Legend". Gateway WhatsApp tidak resmi tidak dipakai.
-- **Payment gateway:** diakses melalui adapter multi-gateway yang dikonfigurasi di Super Admin dan per tenant. Saat rilis hanya DOIT yang aktif, untuk QRIS dan Virtual Account. Tidak ada transfer bank. Di kasir: tunai, kartu debit dan kredit melalui EDC bank yang terintegrasi melalui ECR (lihat batasan EDC), serta QRIS; e-wallet dibayar melalui QRIS. Kartu kredit online dilayani Duitku pada P1 (pascarilis) tanpa mengubah modul lain; e-wallet langsung dan paylater juga pascarilis. Kredensial merchant dimiliki dan disimpan per tenant.
+- **Mode deployment:** satu codebase mendukung mode dedicated dan shared. Rilis 1: Legend berjalan di satu VPS di Jakarta (4 vCPU, 8 GB RAM) milik PT Sultan Solusi Nusantara, dengan compose berisi postgres, migrate, provision-roles, api, web, worker, clamav, dan caddy (K35). Edge node di outlet ditunda (K23).
+- **WhatsApp:** lewat KirimDev (penyedia WhatsApp), bukan WhatsApp Cloud API. Kredensial `KIRIM_*` diisi saat deploy; WhatsApp dinyalakan sesudah nomor produksi aktif dan bukti kepemilikan nomor jadi (K30). Setiap tenant dapat memakai nomor dan display name sendiri. Tanpa SMS (K32).
+- **Payment gateway:** diakses melalui adapter multi-gateway yang dikonfigurasi di Super Admin dan per tenant. Rilis 1: Duitku sebagai gateway online (QRIS, VA, e-wallet, kartu; tiap metode terkunci sampai uji sandbox lulus, kartu kredit sampai prosedur chargeback ada, K26) dan DOIT sebagai adapter pembayaran dengan refund dan langganan mati (K31). Tidak ada transfer bank. Di kasir: tunai, kartu debit dan kredit melalui EDC bank (otomatis lewat ECR bila bank siap, bila tidak EDC manual; lihat batasan EDC), serta QRIS; e-wallet dibayar melalui QRIS. Refund dilakukan manual oleh finance, lalu dicatat (K16, K31). Paylater pascarilis. Kredensial merchant dimiliki dan disimpan per tenant.
 - **Akun dan badan usaha:** seluruh akun pihak ketiga (WhatsApp, DOIT, ojek online, email, domain, dan infrastruktur) atas nama PT Sultan Solusi Nusantara. Untuk sementara Cafe Legend juga dioperasikan oleh PT Sultan Solusi Nusantara, sehingga dana penjualan dicairkan ke rekening PT Sultan. Sistem tetap memisahkan pembukuan per badan usaha dan per outlet sejak awal, sehingga bila kelak Legend dialihkan ke badan usaha lain, cukup didaftarkan sebagai badan usaha baru di sistem dan di DOIT (fitur badan usaha dengan KYC dan rekening pencairan sendiri) tanpa migrasi data.
-- **EDC dan ECR:** EDC disediakan oleh beberapa bank sekaligus atas nama PT Sultan Solusi Nusantara. Setiap bank wajib menyetujui fasilitas ECR (Electronic Cash Register) dan memberikan spesifikasi integrasinya; model EDC harus mendukung ECR melalui LAN atau koneksi lokal lain yang dapat diakses edge node. Integrasi per bank dibangun sebagai implementasi adapter `EdcProvider`. Dana kartu dan QRIS melalui EDC disettle langsung oleh bank masing-masing, terpisah dari settlement DOIT.
+- **EDC dan ECR:** EDC disediakan oleh beberapa bank sekaligus atas nama PT Sultan Solusi Nusantara. Setiap bank wajib menyetujui fasilitas ECR (Electronic Cash Register) dan memberikan spesifikasi integrasinya; model EDC harus mendukung ECR melalui LAN atau koneksi lokal lain yang dapat diakses tablet kasir (rilis 1, lewat aplikasi Android "Legend EDC Bridge" dan agen cloud; rancangan awal lewat edge node ditunda). Integrasi per bank dibangun sebagai implementasi adapter `EdcProvider`. Dinyalakan per bank begitu spesifikasi, terminal uji, dan uji lapangan lulus; hari buka tidak ditunda karena ECR, outlet buka dengan EDC manual (K24). Dana kartu dan QRIS melalui EDC disettle langsung oleh bank masing-masing, terpisah dari settlement DOIT.
 - **Wi-Fi:** perangkat Wi-Fi (controller dan access point) wajib mendukung captive portal eksternal, otorisasi per perangkat melalui RADIUS atau API controller, pembatasan bandwidth per pengguna, dan walled garden ke domain pemesanan. Vendor dipilih paling lambat 2 November 2026.
-- **Smart lock:** vendor dan model smart lock wajib mendukung kredensial PIN atau QR berjangka waktu yang dapat diverifikasi lokal tanpa internet, integrasi melalui jaringan lokal atau API yang dapat dipanggil dari edge node, pembukaan darurat dari dalam, kunci mekanik, serta log akses. Vendor dipilih paling lambat 2 November 2026.
-- **Integrasi ojek online:** dibangun sejak awal, tetapi aktivasinya bergantung pada persetujuan masing-masing platform sebagai mitra integrasi. Sampai disetujui, pesanan ojek online dimasukkan manual melalui POS dengan kanal yang benar.
+- **Smart lock** *(ditunda, bukan rilis 1: shower, K28; rancangan sesudah rilis)***:** vendor dan model smart lock wajib mendukung kredensial PIN atau QR berjangka waktu yang dapat diverifikasi lokal tanpa internet, integrasi melalui jaringan lokal atau API yang dapat dipanggil dari edge node, pembukaan darurat dari dalam, kunci mekanik, serta log akses. Vendor dipilih paling lambat 2 November 2026.
+- **Integrasi ojek online** *(ditunda, bukan rilis 1: K29)***:** adapter dibangun sejak awal dan ada di kode, tetapi mati. Aktivasinya bergantung pada persetujuan masing-masing platform sebagai mitra integrasi. Sampai disetujui, pesanan ojek online dimasukkan manual melalui POS dengan kanal yang benar.
 - **Kendali jadwal:** kontrol keamanan, keuangan, dan isolasi tidak dilonggarkan demi tanggal rilis. Modul yang belum lulus kriteria penerimaan disembunyikan dengan feature flag tanpa menunda pembukaan cafe.
 - **Prasyarat payroll:** payroll pertama dijalankan secara paralel dengan perhitungan manual untuk verifikasi sebelum dibayarkan.
 - **Kebijakan perjanjian:** perjanjian penggunaan platform dan Data Processing Agreement dengan tenant eksternal, maupun dengan badan usaha Legend bila kelak dialihkan, disusun terpisah dari PRD ini.
-- **Pajak layanan fasilitas:** perlakuan pajak layanan shower room dan paket campuran (F&B ditambah shower) dikonfirmasi kepada konsultan pajak sebelum go-live. Sistem menyediakan aturan pajak per item dan alokasi pajak per komponen paket.
+- **Pajak layanan fasilitas** *(shower ditunda, bukan rilis 1: K28; untuk WFC lihat K17–K18)***:** perlakuan pajak layanan shower room dan paket campuran (F&B ditambah shower) dikonfirmasi kepada konsultan pajak sebelum go-live. Sistem menyediakan aturan pajak per item dan alokasi pajak per komponen paket.
 - **Di luar cakupan rilis 25 Desember 2026:**
   - aplikasi native dan armada pengiriman sendiri;
   - pengenalan wajah otomatis;
@@ -248,41 +329,41 @@ Membangun **satu platform multi-tenant** yang untuk setiap tenant menyediakan en
 | D2 | Kepemilikan platform | PT Sultan Solusi Nusantara; tenant lain sebagai pengguna berbayar |
 | D3 | Model produk | Multi-tenant dengan hierarki tenant → brand → outlet; siap untuk cabang baru dan whitelabel |
 | D4 | Stack | TanStack Start, Node.js, PostgreSQL, dan Docker di atas Starter Monorepo; modul 119connect disalin lalu disesuaikan |
-| D5 | Hosting | Deployment shared di region Jakarta, ditambah edge node utama dan cadangan di outlet |
+| D5 | Hosting | Deployment shared di region Jakarta. Rilis 1: satu VPS 4 vCPU/8 GB (K35). Edge node utama dan cadangan di outlet ditunda (K23) |
 | D6 | Akun pihak ketiga | Seluruhnya atas nama PT Sultan Solusi Nusantara |
 | D7 | Badan usaha operator | Sementara PT Sultan Solusi Nusantara; pembukuan tetap dipisah per badan usaha dan outlet sehingga Legend dapat dialihkan ke badan usaha lain tanpa migrasi data |
-| D8 | Jadwal (sementara) | Seluruh P0 aktif 25 Desember 2026; mockup disetujui 2 November; feature-complete 30 November; code freeze 6 Desember; soft opening 18–22 Desember; go/no-go 23 Desember |
+| D8 | Jadwal (sementara, 28 Okt) | Seluruh P0 aktif 25 Desember 2026; mockup disetujui 2 November; feature-complete 30 November; code freeze 6 Desember; soft opening 18–22 Desember; go/no-go 23 Desember. Jadwal terkini: lihat Kalender Milestone di Bagian 3 |
 | D9 | Feature flag | Modul yang belum lulus uji disembunyikan tanpa menunda pembukaan |
 | D10 | Mode bayar | Default bayar di muka; open bill dapat diaktifkan per zona atau tipe meja |
-| D11 | Payment gateway | Adapter multi-gateway yang dikonfigurasi di Super Admin; saat rilis hanya DOIT (QRIS dan Virtual Account) untuk pembayaran online; tanpa transfer bank; kartu online via Duitku pada P1 |
-| D12 | Ojek online | GoFood, GrabFood, dan ShopeeFood disiapkan sejak awal; aktivasi mengikuti persetujuan mitra; sementara pesanan diinput manual di POS |
+| D11 | Payment gateway | Adapter multi-gateway yang dikonfigurasi di Super Admin; tanpa transfer bank. Diubah 8 Des (K26, K31): Duitku gateway online rilis 1 (QRIS, VA, e-wallet, kartu; tiap metode terkunci sampai uji sandbox lulus); DOIT tetap adapter pembayaran, refund dan langganan DOIT mati |
+| D12 | Ojek online | GoFood, GrabFood, dan ShopeeFood disiapkan sejak awal; aktivasi mengikuti persetujuan mitra; sementara pesanan diinput manual di POS. Ditunda, bukan rilis 1 (K29): kode ada dan mati |
 | D13 | Pajak | Dapat dikonfigurasi di Super Admin dan Admin tenant; default PBJT 10% sesuai Perda Kota Bandung No. 1 Tahun 2024; service charge per zona; aturan pajak dapat dibedakan per item |
-| D14 | Metode bayar rilis pertama (keputusan founder 2026-11-09) | Online: QRIS dan Virtual Account via DOIT, tanpa transfer bank; kartu online via Duitku pada P1. Kasir: tunai, EDC (kartu debit/kredit), dan QRIS; e-wallet dibayar lewat QRIS; paylater dan e-wallet langsung pascarilis |
+| D14 | Metode bayar rilis pertama (keputusan founder 2026-11-09; diubah 8 Des, K26) | Online: QRIS, VA, e-wallet, dan kartu via Duitku (tiap metode terkunci sampai uji sandbox lulus), tanpa transfer bank. Kasir: tunai, EDC (kartu debit/kredit), dan QRIS; paylater pascarilis |
 | D14 | Akses staf | Staf outlet masuk dengan PIN pribadi; void, diskon besar, dan refund wajib PIN supervisor |
 | D15 | Login pelanggan | Email (magic link), Google OAuth, dan WhatsApp reverse OTP yang diinisiasi pelanggan; sistem tidak membalas pesan di WhatsApp |
 | D16 | Identitas pelanggan | Nomor WhatsApp terverifikasi menjadi kunci identitas dan syarat memperoleh poin serta akses fasilitas |
 | D17 | Nomor WhatsApp | Setiap tenant memakai nomornya sendiri; Legend memakai display name "Legend" |
 | D18 | Loyalty | Satu mata uang poin; tier berdasarkan belanja 12 bulan bergulir; mission (termasuk stamp card), hadiah ulang tahun, dan referral; poin kedaluwarsa 12 bulan; poin dihitung dari belanja setelah diskon, sebelum pajak dan service charge |
-| D19 | Modul Akses Fasilitas | Modul generik dengan shower room sebagai penggunaan pertama; kelak dapat dipakai untuk locker, meeting room, atau co-working |
-| D20 | Bilik shower | 4 bilik: 2 di area pria dan 2 di area wanita, terpisah; tiket hanya membuka pintu area yang dipilih; jenis kelamin tidak disimpan di profil pelanggan |
-| D21 | Durasi sesi | Default 20 menit ditambah jeda pembersihan yang dapat dikonfigurasi (default 10 menit); kapasitas maksimal 8 sesi per jam |
-| D22 | Jam operasional shower | Dapat dikonfigurasi; default 06.00–10.00; dapat diperluas sepanjang jam buka cafe |
-| D23 | Cara mendapatkan akses | Sekali bayar, menu paket (misalnya Paket Sarapan + Shower), minimum belanja F&B, benefit tier loyalty, dan langganan bulanan; seluruhnya aktif saat rilis |
-| D24 | Langganan bulanan | Kuota akses per bulan; tagihan berulang DOIT berbasis tautan pembayaran (tanpa auto-debit); tagihan dikirim via web push dan email; akses dihentikan bila tagihan belum lunas setelah masa tenggang |
-| D25 | Add-on fasilitas | Handuk, amenities, locker, dan hair dryer bersifat opsional, diaktifkan lewat konfigurasi, dan terhubung ke inventori |
-| D26 | Akses pintu | QR dan PIN 6 digit sekali pakai dalam jendela waktu sesi; smart lock tetap berfungsi offline melalui edge node; pintu selalu dapat dibuka dari dalam; tombol darurat dan kunci mekanik staf; tanpa kamera di dalam bilik |
+| D19 | Modul Akses Fasilitas | Modul generik dengan shower room sebagai penggunaan pertama; kelak dapat dipakai untuk locker, meeting room, atau co-working. Diubah 8 Des: shower ditunda (K28), penggunaan pertama di rilis 1 adalah WFC |
+| D20 | Bilik shower *(ditunda, bukan rilis 1: K28)* | 4 bilik: 2 di area pria dan 2 di area wanita, terpisah; tiket hanya membuka pintu area yang dipilih; jenis kelamin tidak disimpan di profil pelanggan |
+| D21 | Durasi sesi *(shower, ditunda: K28)* | Default 20 menit ditambah jeda pembersihan yang dapat dikonfigurasi (default 10 menit); kapasitas maksimal 8 sesi per jam |
+| D22 | Jam operasional shower *(ditunda: K28)* | Dapat dikonfigurasi; default 06.00–10.00; dapat diperluas sepanjang jam buka cafe |
+| D23 | Cara mendapatkan akses *(shower, ditunda: K28)* | Sekali bayar, menu paket (misalnya Paket Sarapan + Shower), minimum belanja F&B, benefit tier loyalty, dan langganan bulanan; rencana awal: seluruhnya aktif saat rilis |
+| D24 | Langganan bulanan *(shower, ditunda: K28; langganan DOIT mati, K31)* | Kuota akses per bulan; tagihan berulang DOIT berbasis tautan pembayaran (tanpa auto-debit); tagihan dikirim via web push dan email; akses dihentikan bila tagihan belum lunas setelah masa tenggang |
+| D25 | Add-on fasilitas *(shower, ditunda: K28)* | Handuk, amenities, locker, dan hair dryer bersifat opsional, diaktifkan lewat konfigurasi, dan terhubung ke inventori |
+| D26 | Akses pintu *(shower, ditunda: K28)* | QR dan PIN 6 digit sekali pakai dalam jendela waktu sesi; smart lock tetap berfungsi offline melalui edge node; pintu selalu dapat dibuka dari dalam; tombol darurat dan kunci mekanik staf; tanpa kamera di dalam bilik |
 | D27 | HRIS | Setara Talenta; tanggal gajian dan kuota karyawan dapat dikonfigurasi (Legend minimal 30 karyawan) |
 | D28 | Absensi | Selfie, geofence, dan pengikatan perangkat; tanpa pengenalan wajah otomatis; selfie dihapus 90 hari setelah periode payroll ditutup |
 | D29 | Payroll pertama | Dijalankan paralel dengan perhitungan manual sebelum dibayarkan |
 | D30 | Shareholder | Minimal 4 orang; semua melihat kondisi bisnis agregat; porsi bagi hasil dan dividen hanya terlihat oleh pemiliknya; porsi diatur Super Admin atau pengelola dan tercatat berversi |
 | D31 | Dashboard | Owner dan shareholder mobile-first; dashboard manajemen dengan RBAC; HRIS karyawan berbentuk PWA |
 | D32 | AI dan MCP | Tanya AI per role; AI dan agen MCP hanya membaca dan menyusun draf; setiap aksi wajib disetujui manusia berwenang; Tanya AI dan MCP memakai lapisan tools yang sama |
-| D33 | Pascarilis (P1) | Self-order kiosk, pre-order pickup online, menu bahasa Inggris, pencairan gaji otomatis, integrasi Duitku, e-voucher hadiah, tip digital, sensor suhu otomatis, lost & found, insiden, dan K3, serta paket penjualan platform (Theme Kit self-service, template tambahan, editor kamus istilah, label "powered by", tenant demo, dan billing langganan) |
+| D33 | Pascarilis (P1) | Self-order kiosk, pre-order pickup online, menu bahasa Inggris, pencairan gaji otomatis dan integrasi Duitku (keduanya dipindah ke rilis 1, K26), e-voucher hadiah, tip digital, sensor suhu otomatis, lost & found, insiden, dan K3, serta paket penjualan platform (Theme Kit self-service, template tambahan, editor kamus istilah, label "powered by", tenant demo, dan billing langganan) |
 | D34 | Metode development | Agentic development dengan AI agent dan subagent paralel; tanpa fase kode; contract-first; 13 workstream setelah Fondasi (WS-00) |
 | D35 | Pakai ulang 119connect | Modul dari https://github.com/ifanshori99/119connect-portal-alumni disalin dan disesuaikan, tidak dibangun dua kali |
-| D36 | EDC terintegrasi | EDC multi-bank terhubung ke POS melalui ECR; kasir tidak mengetik ulang nominal; EDC melayani kartu debit, kartu kredit, dan QRIS untuk pelanggan yang membayar di kasir; pilihan bank dan metode di kasir diatur per outlet |
+| D36 | EDC terintegrasi | EDC multi-bank terhubung ke POS melalui ECR (rilis 1: lewat EDC Bridge Android, dinyalakan per bank; cadangan EDC manual, K24); kasir tidak mengetik ulang nominal; EDC melayani kartu debit, kartu kredit, dan QRIS untuk pelanggan yang membayar di kasir; pilihan bank dan metode di kasir diatur per outlet |
 | D37 | Wi-Fi tamu | Captive portal yang dibuka dari QR meja dengan login WhatsApp yang sama; maksimal 2 perangkat per akun; halaman pemesanan dan pembayaran selalu dapat diakses tanpa login Wi-Fi |
-| D38 | Kebijakan WFC | Zona WFC terpisah dari zona reguler; Wi-Fi gratis 2 jam per hari dan bertambah 1 jam setiap belanja Rp30.000; jam ramai: durasi gratis 1 jam dan minimum spend per jam di Zona WFC; koneksi diturunkan, tidak diputus; day pass, reservasi kursi, dan langganan WFC; seluruh angka dapat dikonfigurasi |
+| D38 | Kebijakan WFC | Zona WFC terpisah dari zona reguler; Wi-Fi gratis 2 jam per hari dan bertambah 1 jam setiap belanja Rp30.000; jam ramai: durasi gratis 1 jam dan minimum spend per jam di Zona WFC; koneksi diturunkan, tidak diputus; day pass, reservasi kursi, dan langganan WFC; seluruh angka dapat dikonfigurasi. Diubah 8 Des: WFC berbayar di rilis 1, angka diisi Owner (K1–K12) |
 | D39 | Item gagal setelah dibayar | Diperlakukan sebagai kegagalan operasional atau sistem; pelanggan hanya ditawari ganti menu atau kredit voucher; refund hanya manual oleh supervisor dengan approval bila pelanggan menolak keduanya |
 | D40 | Struk | Nomor struk berurutan tanpa celah; e-receipt dan kuitansi memuat nama dan alamat Cafe Legend |
 | D41 | Operasional Harian | Modul baru (WS-14): checklist, log keamanan pangan, label prep, daftar prep, perawatan peralatan, dan serah terima shift |
@@ -339,12 +420,12 @@ Aturan pengelolaan:
 | R03 | Review manusia menjadi hambatan | Review manusia hanya untuk kode sensitif (uang, autentikasi, isolasi, izin AI dan MCP); kode lain lulus CI dan review otomatis | Antrean review lebih dari 24 jam | Reviewer kedua yang ditunjuk sejak awal; jadwal review harian tetap | Lead Engineer |
 | R04 | Repositori 119connect belum dapat diakses agent | Akses diberikan sebelum WS-00 dimulai | Inventarisasi modul gagal di awal WS-00 | Modul dibangun dari spesifikasi PRD; estimasi tambahan 2–3 hari pada WS-00 dan WS-01 | Owner |
 | R05 | Verifikasi Meta dan nomor WhatsApp tertunda | Diajukan 28 Oktober dengan dokumen lengkap; display name sesuai brand | Status verifikasi dipantau setiap hari | Login email dan Google tetap tersedia; penautan WhatsApp untuk poin diaktifkan menyusul tanpa perubahan kode | Owner |
-| R06 | KYC atau aktivasi live DOIT tertunda | Diajukan 28 Oktober; checklist onboarding DOIT diselesaikan di sandbox sejak WS-05 dimulai | Status per metode (QRIS, VA) dipantau setiap hari | Tunai, kartu, dan QRIS melalui EDC bank yang terintegrasi; QRIS statis bank dengan konfirmasi manual kasir sebagai cadangan terakhir | Owner |
-| R07 | Gangguan DOIT saat operasional (satu gateway online) | Monitoring status DOIT dan webhook; idempotensi dan pengecekan status terjadwal | Alert bila tingkat kegagalan pembayaran lebih dari 5% dalam 10 menit atau webhook tertunda | Halaman pelanggan otomatis mengarahkan ke pembayaran di kasir (tunai, atau kartu dan QRIS melalui EDC bank); integrasi Duitku pada P1 sebagai gateway kedua | Lead Engineer |
-| R08 | Kemitraan ojek online tertunda | Diajukan 28 Oktober | Status pengajuan dipantau setiap minggu | Pesanan ojek online diinput manual di POS dengan kanal dan harga yang benar | Owner |
-| R09 | Internet outlet terputus saat ramai | Dua ISP berbeda (fiber utama dan cadangan) ditambah modem 4G; edge node offline-first | Monitoring koneksi per jalur dengan alert ke supervisor | POS, KDS, cetak, absensi, dan smart lock tetap berjalan melalui edge node; waiter memakai captain order | Lead Engineer |
-| R10 | Edge node atau listrik outlet gagal | Edge node utama dan standby; UPS minimal 2 jam untuk edge node dan jaringan | Heartbeat edge node dan status UPS | Pengalihan ke standby ≤ 15 menit; kasir dan dapur memakai printer fallback | Lead Engineer |
-| R11 | Smart lock tidak mendukung offline, terlambat dipasang, atau gagal | Syarat offline sebagai kriteria wajib pemilihan vendor; 1 unit cadangan dibeli; instalasi paling lambat 5 Desember | Uji 4 jam tanpa internet; alert baterai lemah dan kegagalan buka | Kunci mekanik staf; attendant membukakan pintu; unit cadangan dipasang | Outlet Manager |
+| R06 | KYC atau aktivasi live DOIT atau Duitku tertunda | Diajukan 28 Oktober; checklist onboarding diselesaikan di sandbox sejak WS-05 dimulai; Duitku sandbox menunggu domain staging | Status per metode (QRIS, VA, e-wallet, kartu) dipantau setiap hari | Tunai, kartu, dan QRIS melalui EDC bank yang terintegrasi; QRIS statis bank dengan konfirmasi manual kasir sebagai cadangan terakhir | Owner |
+| R07 | Gangguan gateway online (Duitku atau DOIT) saat operasional | Monitoring status gateway dan webhook; idempotensi dan pengecekan status terjadwal | Alert bila tingkat kegagalan pembayaran lebih dari 5% dalam 10 menit atau webhook tertunda | Halaman pelanggan otomatis mengarahkan ke pembayaran di kasir (tunai, atau kartu dan QRIS melalui EDC bank); gateway kedua (Duitku dan DOIT) tersedia sebagai adapter | Lead Engineer |
+| R08 | Kemitraan ojek online tertunda (ditunda, bukan rilis 1: K29) | Diajukan 28 Oktober | Status pengajuan dipantau setiap minggu | Pesanan ojek online diinput manual di POS dengan kanal dan harga yang benar | Owner |
+| R09 | Internet outlet terputus saat ramai | Dua ISP berbeda (fiber utama dan cadangan) ditambah modem 4G. Rilis 1 cloud saja: kasir tablet punya antrean offline | Monitoring koneksi per jalur dengan alert ke supervisor | Kasir menerima tunai dan EDC manual di tablet lalu mengirim ulang saat online (K27); poin, voucher, DP, dan QRIS ditahan sampai online. (Rancangan edge, ditunda: POS, KDS, cetak, absensi, dan smart lock tetap berjalan melalui edge node.) | Lead Engineer |
+| R10 | Edge node atau listrik outlet gagal (ditunda, bukan rilis 1: edge, K23) | Edge node utama dan standby; UPS minimal 2 jam untuk edge node dan jaringan | Heartbeat edge node dan status UPS | Pengalihan ke standby ≤ 15 menit; kasir dan dapur memakai printer fallback. | Lead Engineer |
+| R11 | (Ditunda, bukan rilis 1: shower, K28) Smart lock tidak mendukung offline, terlambat dipasang, atau gagal | Syarat offline sebagai kriteria wajib pemilihan vendor; 1 unit cadangan dibeli; instalasi paling lambat 5 Desember | Uji 4 jam tanpa internet; alert baterai lemah dan kegagalan buka | Kunci mekanik staf; attendant membukakan pintu; unit cadangan dipasang | Outlet Manager |
 | R12 | Hardware lain terlambat atau rusak | Pemesanan 2 November dari pemasok dengan stok tersedia; cadangan 1 unit untuk tablet KDS, printer, dan ponsel waiter | Status pengiriman dipantau setiap minggu | Unit cadangan; tiket dicetak di printer stasiun bila KDS bermasalah | Outlet Manager |
 | R13 | Data menu, resep, dan supplier belum lengkap | Template impor sejak awal; target tanggal A8–A10 | Laporan kelengkapan data harian | Menu tanpa resep tetap dapat dijual dan ditandai di laporan HPP; pengisian resep dilanjutkan setelah rilis dengan prioritas menu terlaris | Outlet Manager |
 | R14 | Karyawan belum terbiasa dengan sistem | Pelatihan per role, mode latihan, modul pelatihan di HRIS, dan soft opening 5 hari | Kuis pelatihan; jumlah override dan kesalahan selama soft opening | Tim development siaga di lokasi pada minggu pertama; Tanya AI untuk panduan SOP | Outlet Manager |
@@ -354,7 +435,7 @@ Aturan pengelolaan:
 | R18 | Biaya AI dan WhatsApp melonjak | Plafon bulanan per tenant; tanpa balasan WhatsApp default | Peringatan otomatis di 80% plafon | Penghentian otomatis di 100% plafon; fitur inti operasional tidak bergantung pada AI | Owner |
 | R19 | Dana penjualan bercampur dengan keuangan PT Sultan Solusi Nusantara | Pembukuan per badan usaha dan per outlet sejak awal; laporan laba rugi Legend terpisah | Rekonsiliasi bulanan per outlet | Legend dapat dialihkan ke badan usaha tersendiri tanpa migrasi data | Finance |
 | R20 | Perubahan tarif pajak daerah, BPJS, atau PPh 21 | Seluruh tarif dikonfigurasi berversi dengan tanggal efektif | Pemantauan regulasi bulanan oleh Finance | Tarif baru diaktifkan dari panel tanpa redeploy | Finance |
-| R21 | Perlakuan pajak layanan shower belum pasti | Konfirmasi konsultan pajak (A20) sebelum 1 Desember | Status A20 di rapat risiko mingguan | Aturan pajak per item dapat diubah dari panel kapan pun; transaksi yang sudah terjadi dikoreksi melalui jurnal penyesuaian | Finance |
+| R21 | Perlakuan pajak layanan shower belum pasti (shower ditunda, K28; WFC mengikuti K17–K18, ditinjau akuntan sesudah rilis) | Konfirmasi konsultan pajak (A20) sebelum 1 Desember | Status A20 di rapat risiko mingguan | Aturan pajak per item dapat diubah dari panel kapan pun; transaksi yang sudah terjadi dikoreksi melalui jurnal penyesuaian | Finance |
 | R22 | Persetujuan atau spesifikasi ECR dari bank tertunda, atau integrasi ECR gagal di outlet | Pengajuan ECR ke beberapa bank sekaligus pada 2 November; model EDC dikonfirmasi mendukung ECR sebelum dipasang; uji integrasi per bank di staging dengan perangkat asli | Status pengajuan per bank di rapat risiko mingguan; heartbeat koneksi ECR per terminal dan alert bila terputus | Bank yang lebih dulu siap dipakai sebagai default; EDC bank lain berjalan standalone dengan input manual nomor referensi, wajib PIN supervisor, dan ditandai untuk dicocokkan pada rekonsiliasi | Owner dan Lead Engineer |
 | R23 | Perangkat Wi-Fi tidak mendukung captive portal eksternal atau tidak sanggup melayani 300 perangkat | Syarat captive portal dan RADIUS atau API sebagai kriteria wajib pemilihan vendor; survei area sebelum pemasangan | Uji beban Wi-Fi dengan 300 perangkat; monitoring koneksi per access point | Wi-Fi tamu dengan password yang berganti harian ditampilkan di meja, tanpa kuota otomatis, sambil perangkat diganti | Lead Engineer |
 | R24 | Kebijakan WFC dirasa tidak nyaman dan memicu ulasan buruk | Koneksi tidak pernah diputus, pengingat sopan melalui ponsel, staf tidak menegur, dan jam sepi dilonggarkan | Rating dan keluhan yang menyebut Wi-Fi atau WFC dipantau setiap minggu | Angka kebijakan diubah seketika dari panel; uji coba selama soft opening | Outlet Manager |
@@ -379,7 +460,7 @@ Pengembangan memakai **agentic development**: beberapa AI agent dan subagent bek
 |----|------------|-------|----------------|------------|
 | WS-00 | Fondasi Bersama | 3, serta kerangka inti 4, 6, dan 7 | TEN-01, TEN-02, CI hijau | Repositori dan akses repo 119connect |
 | WS-01 | Platform, Identitas & Akses | 4, 6, 7 | TEN, AUTH | WS-00 |
-| WS-02 | Edge Node, Perangkat, Print, EDC, Wi-Fi & Lock Agent | 5, serta lock agent pada 25 | EDG, EDC-05, FAC-03, FAC-08 | WS-00 |
+| WS-02 | Edge Node, Perangkat, Print, EDC, Wi-Fi & Lock Agent (rilis 1: edge ditunda; tersisa status/kesehatan, cetak dari tablet, EDC Bridge) | 5, serta lock agent pada 25 | EDG, EDC-05, FAC-03, FAC-08 | WS-00 |
 | WS-03 | Menu, Meja & QR Order | 8, 9, 10 | ORD | WS-00; kontrak pembayaran WS-05 |
 | WS-04 | POS & Dapur | 11, 12 | POS, KDS | WS-00; kontrak WS-02 dan WS-05 |
 | WS-05 | Pembayaran, EDC, Pajak & Notifikasi | 13, 14, 15 | PAY, EDC | WS-00; EDC agent dari WS-02 |
@@ -396,25 +477,16 @@ Pengembangan memakai **agentic development**: beberapa AI agent dan subagent bek
 | — | Persiapan Non-Kode | 2 | Akun live, hardware terpasang | Dikerjakan manusia, terikat kalender |
 
 ### Kalender Milestone
-Pekerjaan kode tidak lagi dibagi per fase. Kalender di bawah hanya memuat milestone yang terikat waktu, terutama pekerjaan non-kode yang tidak dapat dipercepat oleh agent.
+Per 8 Desember 2026 kalender 28 Oktober sudah lewat dan tidak dipakai lagi. Pekerjaan kode tidak dibagi per fase. Yang tersisa menuju rilis ada di `docs/HANDOFF-2026-12-08.md` bagian 6. Target rilis tetap 25 Desember 2026, bergantung pada VPS dan domain dari founder.
 
-| Tanggal | Milestone | Keterangan |
-|---------|-----------|------------|
-| 28 Okt 2026 | Pengajuan akun pihak ketiga | Meta Business, nomor WhatsApp, DOIT, dan ojek online atas nama PT Sultan Solusi Nusantara |
-| 30 Okt–3 Nov 2026 | WS-00 Fondasi selesai | Dikerjakan paralel dengan mockup karena tidak bergantung pada tampilan |
-| 2 Nov 2026 | Mockup disetujui; hardware dan smart lock dipesan | Persetujuan owner |
-| 3–30 Nov 2026 | WS-01 s.d. WS-12 berjalan paralel | WS-13 berjalan terus-menerus |
-| **30 Nov 2026** | **Feature-complete** | Seluruh fitur P0 terpasang di staging dan seluruh test kriteria penerimaan berjalan |
-| 1–6 Des 2026 | Penyempurnaan integrasi | Perbaikan dari hasil uji lintas modul |
-| 5 Des 2026 | Hardware dan jaringan terpasang | Edge node, POS, KDS, printer, smart lock, tombol darurat, access point, dan dual WAN |
-| **6 Des 2026** | **Code freeze** | Setelah tanggal ini hanya perbaikan bug yang masuk |
-| 1–10 Des 2026 | UAT per role | Pengujian oleh calon pengguna nyata dengan skenario tertulis |
-| 7–12 Des 2026 | Uji beban, keamanan, restore, EDC, dan shower room | Simulasi 300 perangkat pelanggan, 150 sesi meja, 600 item per jam; uji OWASP, isolasi, prompt injection, dan restore; uji smart lock online dan offline serta simulasi pagi dengan 8 sesi per jam; uji ECR setiap bank dengan EDC asli, termasuk void, putus koneksi, dan settlement |
-| 7–17 Des 2026 | Input data produksi | Menu, resep, supplier, stok awal, karyawan, payroll, CoA, saldo awal, dan pemegang saham |
-| 10–17 Des 2026 | Pelatihan karyawan | Per role, memakai mode latihan dan modul pelatihan di HRIS |
-| 18–22 Des 2026 | Soft opening | Operasional nyata terbatas (undangan) dengan transaksi sungguhan |
-| 23 Des 2026 | Go/no-go | Keputusan per modul berdasarkan kriteria penerimaan; modul yang belum lulus disembunyikan dengan feature flag |
-| **25 Des 2026** | **Rilis** | Cafe Legend buka, dengan tim development siaga di lokasi selama minggu pertama |
+| Tahap | Isi | Syarat |
+|-------|-----|--------|
+| 1. Bisa langsung | Laporan rilis 1 dengan data asli (K22); UI WFC (member, staf, konfigurasi angka bisnis, kasir kredit) tanpa mockup terpisah (K37); jurnal pendapatan kursi WFC (K17–K18); refund dana parkir tidak membekukan pass (K4); sisa UI kasir ECR; UI refund QRIS kasir dan "Refund perlu tindak lanjut"; PPh21 karyawan diangkat tetap (K19); bukti kepemilikan nomor WhatsApp; batas biaya per metode gateway | Tanpa staging |
+| 2. Staging | Deploy staging di VPS dan latihan backup-restore pgBackRest; KirimDev, email, Sentry; bukti sandbox Duitku per metode, lalu nyalakan satu per satu (K26); uji beban di 4 vCPU/8 GB; cek gerbang rilis di data staging | VPS dan domain dari founder |
+| 3. ECR bank | Uji ECR per bank dengan terminal asli. Bila belum siap saat buka, EDC manual (K24) | Spesifikasi ECR dan terminal uji dari bank |
+| 4. Gerbang rilis | Suite penuh sekali di worktree bersih `int/rc2` (`pnpm check`, `pnpm build`, `pnpm test:e2e`); founder melihat UI di staging sekali (K37); founder setuju merge `int/rc2` ke `main` dan deploy production; kredensial production diketik founder di server | Tahap 1 dan 2 selesai |
+
+Urutan keseluruhan: staging di VPS, uji sandbox Duitku, uji ECR bank (bila ada), UI review founder di staging, gerbang rilis, production.
 
 ### Kelompok A — Mockup & Persiapan
 Mockup dikerjakan paralel dengan WS-00. Persiapan non-kode dikerjakan manusia dan menjadi jalur kritis jadwal.
@@ -440,18 +512,18 @@ Mockup dikerjakan paralel dengan WS-00. Persiapan non-kode dikerjakan manusia da
 
 **2. Persiapan Infrastruktur, Akun & Hardware** — Pekerjaan non-kode yang menjadi jalur kritis jadwal.
 - **Domain & Cloud [P0]** — Domain Legend dan domain platform, server cloud region Jakarta, object storage, serta CDN.
-- **WhatsApp Business Platform [P0]** — Verifikasi Meta Business, pendaftaran nomor khusus dengan display name "Legend", dan metode pembayaran di Billing Hub untuk mengantisipasi pesan berbayar.
-- **Payment Gateway [P0]** — Pendaftaran dan KYC DOIT atas nama PT Sultan Solusi Nusantara, uji sandbox, penyelesaian checklist onboarding hingga live, serta aktivasi QRIS, Virtual Account, dan tagihan berulang.
-- **Smart Lock [P0]** — Pemilihan vendor dan model yang memenuhi syarat offline (lihat Batasan), uji kompatibilitas dengan edge node, dan pemesanan unit.
-- **Ojek Online [P0]** — Pengajuan sebagai mitra atau pengguna integrasi GoFood, GrabFood, dan ShopeeFood.
+- **WhatsApp [P0]** — Rilis 1 lewat KirimDev (bukan Meta Cloud API): nomor khusus dengan display name "Legend", kredensial `KIRIM_*` diketik di server saat deploy, dinyalakan sesudah bukti kepemilikan nomor jadi (K30).
+- **Payment Gateway [P0]** — Rilis 1: Duitku (QRIS, VA, e-wallet, kartu; uji sandbox di staging, tiap metode dinyalakan setelah lulus, K26) dan DOIT untuk pembayaran. KYC atas nama PT Sultan Solusi Nusantara. Tagihan berulang DOIT mati (K31).
+- **Smart Lock** *(ditunda, bukan rilis 1: shower, K28)* **[P0]** — Pemilihan vendor dan model yang memenuhi syarat offline (lihat Batasan), uji kompatibilitas dengan edge node, dan pemesanan unit.
+- **Ojek Online** *(ditunda, bukan rilis 1: K29)* **[P0]** — Pengajuan sebagai mitra atau pengguna integrasi GoFood, GrabFood, dan ShopeeFood.
 - **Email [P0]** — Penyedia email transaksional beserta SPF, DKIM, dan DMARC.
-- **Jaringan Outlet [P0]** — Router multi-WAN dengan dua ISP berbeda (fiber utama dan cadangan) ditambah modem 4G, VLAN terpisah untuk perangkat operasional dan Wi-Fi tamu, access point yang mencakup seluruh area 300 seat dan area shower room, serta UPS untuk edge node dan perangkat jaringan.
+- **Jaringan Outlet [P0]** — Router multi-WAN dengan dua ISP berbeda (fiber utama dan cadangan) ditambah modem 4G, VLAN terpisah untuk perangkat operasional dan Wi-Fi tamu, access point yang mencakup seluruh area 300 seat (dan area shower room, ditunda), serta UPS untuk perangkat jaringan (dan edge node bila dibuka).
 - **Hardware Outlet [P0]** — Kebutuhan indikatif untuk 250–300 seat, difinalkan setelah denah (A2):
 
 | Perangkat | Jumlah Indikatif | Kegunaan |
 |-----------|------------------|----------|
-| Mini PC edge node | 2 (utama dan standby) | Server lokal, sinkronisasi, dan print agent |
-| UPS | 2 | Daya cadangan minimal 2 jam untuk edge node dan perangkat jaringan |
+| Mini PC edge node (ditunda, bukan rilis 1: K23) | 2 (utama dan standby) | Server lokal, sinkronisasi, dan print agent |
+| UPS | 2 | Daya cadangan minimal 2 jam untuk perangkat jaringan (dan edge node bila dibuka) |
 | Terminal POS layar sentuh | 3 | Kasir utama, kasir kedua, dan meja pickup |
 | Customer display | 2 | Tampilan transaksi untuk pelanggan di kasir |
 | Tablet KDS | 6 + 1 cadangan | Bar kopi, bar nonkopi, dapur panas, dapur dingin, pastry, dan expo |
@@ -460,7 +532,7 @@ Mockup dikerjakan paralel dengan WS-00. Persiapan non-kode dikerjakan manusia da
 | Printer thermal | 8 + 1 cadangan | Struk kasir (2) dan cadangan tiket per stasiun (6) |
 | Cash drawer | 2 | Kasir |
 | EDC bank dengan ECR | 2–3 (dari beberapa bank) | Kartu debit, kartu kredit, dan QRIS di kasir, terhubung ke POS melalui LAN |
-| Smart lock bilik shower | 4 + 1 cadangan | Akses bilik dengan QR atau PIN berjangka |
+| Smart lock bilik shower (ditunda, bukan rilis 1: K28) | 4 + 1 cadangan | Akses bilik dengan QR atau PIN berjangka |
 | Smart lock pintu area (opsional) | 2 | Akses area pria dan area wanita |
 | Tombol darurat bilik | 4 | Panggilan bantuan ke staf |
 | Tablet status shower room | 1 | Papan status bilik dan checklist kebersihan di area housekeeping |
@@ -477,7 +549,7 @@ Workstream WS-00 s.d. WS-05.
 - **Inventarisasi Modul 119connect [P0]** — Langkah pertama WS-00: memetakan modul yang benar-benar ada di repositori 119connect terhadap tabel modul pakai ulang di Bagian 7, lalu menyalin dan menyesuaikannya. Modul yang belum ada dibangun dari spesifikasi PRD ini.
 - **Kontrak Bersama [P0]** — Konvensi tenant dan RLS, kerangka sesi dan pemeriksaan izin, model event dan outbox, schema dan tipe data per domain, katalog event domain, interface adapter (`PaymentProvider`, `EdcProvider`, `WifiProvider`, `MessagingProvider`, `DeliveryChannel`, `LockProvider`), lapisan metrik, serta Design System Platform (token Base Theme, struktur Tenant Theme, komponen dasar, dan DESIGN.md) yang dikunci sebelum workstream lain mulai.
 - **Aktivasi SSR [P0]** — TanStack Start mode SSR dengan area rute publik, pelanggan, operasional, dapur, manajemen, owner, karyawan, platform, dan MCP.
-- **Environment & Deployment [P0]** — Development, staging, dan production berbasis Docker, ditambah image edge node. Environment di luar production hanya memakai data sintetis.
+- **Environment & Deployment [P0]** — Development, staging, dan production berbasis Docker (rilis 1: satu VPS dengan compose; image edge node ditunda). Environment di luar production hanya memakai data sintetis.
 - **CI Quality Gate [P0]** — Lint, type check, automated test (termasuk uji isolasi tenant dan role), uji sinkronisasi offline, Lighthouse, dan pemindaian dependensi.
 - **Backup & Monitoring [P0]** — Point-in-time recovery, uptime monitoring, structured log, heartbeat perangkat outlet, dan alert aktif sejak staging.
 - **Modul Pakai Ulang [P0]** — Hasil inventarisasi: autentikasi WhatsApp reverse OTP, magic link, MFA, sesi, multi-tenant RLS, RBAC, outbox notifikasi, audit log, dan AI gateway diambil dari 119connect lalu disesuaikan dengan kebutuhan Legend.
@@ -513,6 +585,7 @@ Workstream WS-00 s.d. WS-05.
 | TEN-10 | Tenant Theme dengan kontras di bawah WCAG 2.2 AA tidak dapat diaktifkan |
 
 **5. Edge Node & Offline-First** — Operasional outlet tetap berjalan tanpa internet.
+> **Ditunda, bukan rilis 1** (cloud saja, K23; saklar `EDGE_MODE`, `EDGE_NODES_ENABLED`, `EDGE_FAILOVER_ENABLED`, `EDC_AGENT_ENABLED` mati, `deploy.sh` menolak jalan bila menyala). Kriteria EDG-01 sampai EDG-05 dan EDC-05 tidak berlaku di rilis 1. Isi di bawah adalah rancangan sesudah rilis, dibuka bila founder memutuskan mini PC. Pengganti rilis 1: POS offline di tablet (tunai dan EDC manual, K27), cetak dari tablet (RawBT/ESC-POS dari cloud, cadangan `window.print`), dan EDC lewat EDC Bridge Android.
 - **Server Lokal [P0]** — Setiap outlet memiliki edge node yang menjalankan image Docker yang sama dengan cloud dalam mode edge: API operasional, PostgreSQL lokal, WebSocket, dan print agent. Seluruh perangkat staf terhubung ke edge node melalui VLAN operasional.
 - **Pembagian Sumber Kebenaran [P0]** — Master data (menu, harga, resep, karyawan, role) bersumber dari cloud dan disalin ke edge. Data transaksi yang sedang berjalan (sesi meja, pesanan, tiket dapur, pembayaran tunai dan EDC, absensi di outlet) ditulis di edge lebih dahulu sebagai event append-only lalu disinkronkan ke cloud.
 - **Sinkronisasi [P0]** — Outbox per arah dengan ID event unik (ULID), idempoten, terurut per agregat, dan dapat dilanjutkan setelah putus. Konflik master data dimenangkan cloud; event transaksi tidak pernah ditimpa.
@@ -534,7 +607,7 @@ Workstream WS-00 s.d. WS-05.
 | EDG-05 | Kegagalan printer atau KDS terdeteksi ≤ 30 detik dan memicu fallback serta notifikasi ke supervisor |
 
 **6. Autentikasi & Identitas** — Masuk tanpa kata sandi bagi pelanggan dan masuk cepat namun aman bagi staf.
-- **Pelanggan — WhatsApp Reverse OTP [P0]** — Halaman login membuat *login challenge* dengan kode acak yang terikat ke browser. Di ponsel, tombol "Masuk dengan WhatsApp" membuka WhatsApp dengan pesan terisi otomatis (misalnya `MASUK LEGEND K7Q4-M2XD`) ke nomor Legend; di desktop, kode ditampilkan sebagai QR. Webhook Cloud API menerima pesan, mencocokkan kode dan nomor pengirim, lalu browser masuk otomatis. **Sistem tidak membalas di WhatsApp secara default**; konfirmasi tampil di browser.
+- **Pelanggan — WhatsApp Reverse OTP [P0]** — Halaman login membuat *login challenge* dengan kode acak yang terikat ke browser. Di ponsel, tombol "Masuk dengan WhatsApp" membuka WhatsApp dengan pesan terisi otomatis (misalnya `MASUK LEGEND K7Q4-M2XD`) ke nomor Legend; di desktop, kode ditampilkan sebagai QR. Webhook KirimDev menerima pesan (dinyalakan sesudah nomor produksi aktif dan bukti kepemilikan nomor jadi, K30), mencocokkan kode dan nomor pengirim, lalu browser masuk otomatis. **Sistem tidak membalas di WhatsApp secara default**; konfirmasi tampil di browser.
 - **Pelanggan — Magic Link Email dan Google OAuth [P0]** — Alternatif masuk bagi pelanggan yang tidak ingin memakai WhatsApp.
 - **Penautan WhatsApp [P0]** — Pelanggan yang masuk via email atau Google diminta menghubungkan nomor WhatsApp melalui alur reverse OTP yang sama sebelum dapat mengumpulkan atau menukar poin maupun memesan fasilitas. Insentif bonus poin dapat diatur.
 - **Graf Identitas Pelanggan [P0]** — Satu akun dapat memiliki beberapa identitas (WhatsApp, email, Google). Nomor WhatsApp terverifikasi menjadi kunci profil pelanggan per tenant. Bila dua akun terbukti memiliki nomor yang sama, keduanya digabung dengan riwayat yang utuh.
@@ -647,7 +720,7 @@ Workstream WS-00 s.d. WS-05.
 *Kriteria penerimaan POS:*
 | ID | Kriteria wajib |
 |----|----------------|
-| POS-01 | Transaksi standar tersimpan ≤ 1 detik di edge node, online maupun offline |
+| POS-01 | Transaksi standar tersimpan ≤ 1 detik di server cloud saat online dan di antrean lokal tablet saat offline (rilis 1; semula: di edge node) |
 | POS-02 | Void, diskon di atas ambang, dan refund tidak dapat dilakukan tanpa approval yang sah dan selalu tercatat dengan alasan |
 | POS-03 | Tutup shift memakai blind count; selisih kas tidak dapat disembunyikan atau diubah setelah disetujui |
 | POS-04 | Transaksi final tidak dapat dihapus; koreksi dilakukan melalui void atau refund yang tertaut |
@@ -679,13 +752,14 @@ Workstream WS-00 s.d. WS-05.
 | KDS-07 | Setiap remake dan comp tercatat dengan alasan, pengguna, dan biaya bahan |
 
 **13. Orkestrasi Pembayaran** — Satu antarmuka untuk banyak gateway.
-- **Adapter Gateway [P0]** — Interface `PaymentProvider` dengan implementasi **DOIT** saat rilis. Implementasi **Duitku** menyusul pada P1 tanpa perubahan modul lain. Super Admin mengaktifkan gateway yang tersedia; admin tenant memasukkan kredensial dan memilih routing.
+- **Adapter Gateway [P0]** — Interface `PaymentProvider` dengan implementasi **Duitku** (gateway online rilis 1) dan **DOIT** (pembayaran; refund dan langganan DOIT mati, K31). Super Admin mengaktifkan gateway yang tersedia; admin tenant memasukkan kredensial dan memilih routing.
+- **Metode Duitku [P0]** — QRIS, VA, e-wallet, dan kartu. Tiap metode terkunci lewat `DUITKU_ENABLED_METHODS` sampai uji sandbox lulus di staging; QRIS jalan lebih dulu; kartu kredit terkunci sampai prosedur chargeback dan jurnalnya ada (K26). Biaya layanan ke tamu lewat `DUITKU_GUEST_FEE_METHODS` (kosong sampai K21 dicek): baris terpisah di struk, di luar dasar PBJT dan bagi hasil, tanpa PPN (K20). Bila biaya Duitku nyata lebih besar dari biaya layanan yang dibayar tamu, kanal dikunci otomatis dan finance mengklaim selisih (K13).
 - **Metode DOIT [P0]** — QRIS dinamis (seluruh bank dan e-wallet) dan Virtual Account per bank. Transfer bank tidak masuk rilis pertama. Daftar metode aktif diambil dari endpoint DOIT, bukan ditulis tetap di kode.
-- **Routing per Metode [P0]** — Default Legend: seluruh metode online melalui DOIT. Routing dapat diubah per tenant atau outlet tanpa redeploy setelah gateway lain tersedia.
-- **Failover [P0]** — Selama hanya DOIT yang aktif, kegagalan gateway membuat halaman pelanggan mengarahkan pembayaran ke kasir (tunai atau EDC) dan memberi tahu supervisor. Setelah gateway kedua aktif, transaksi baru otomatis dialihkan ke gateway cadangan yang mendukung metode tersebut.
+- **Routing per Metode [P0]** — Default Legend rilis 1: metode online melalui Duitku sesuai metode yang sudah dinyalakan. Routing dapat diubah per tenant atau outlet tanpa redeploy.
+- **Failover [P0]** — Selama hanya satu gateway yang aktif untuk suatu metode, kegagalan gateway membuat halaman pelanggan mengarahkan pembayaran ke kasir (tunai atau EDC) dan memberi tahu supervisor. Setelah gateway kedua aktif, transaksi baru otomatis dialihkan ke gateway cadangan yang mendukung metode tersebut.
 - **Siklus Pembayaran [P0]** — Payment intent dibuat server dengan nominal dari server, idempotency key unik, masa berlaku, dan status `pending` → `paid` / `expired` / `failed` → `refunded`. Pembayaran yang lunas setelah kedaluwarsa diterima dan ditandai untuk ditindaklanjuti.
-- **Webhook Terverifikasi [P0]** — Webhook DOIT diverifikasi dengan header `PayBridge-Signature` (HMAC-SHA256), dideduplikasi per ID event, dan disimpan lebih dahulu lalu diproses idempoten. Urutan kedatangan tidak dijadikan acuan; status pada payload yang menjadi sumber kebenaran. Verifikasi Duitku (signature HMAC-SHA256 dan whitelist IP) disiapkan bersama adapter P1.
-- **Tagihan Berulang [P0]** — Langganan fasilitas memakai fitur Recurring Billing DOIT (paket, langganan, dan event `invoice.created`). DOIT tidak menyimpan kartu dan tidak melakukan auto-debit, sehingga setiap periode sistem mengirim tautan pembayaran kepada pelanggan.
+- **Webhook Terverifikasi [P0]** — Webhook DOIT diverifikasi dengan header `PayBridge-Signature` (HMAC-SHA256), dideduplikasi per ID event, dan disimpan lebih dahulu lalu diproses idempoten. Urutan kedatangan tidak dijadikan acuan; status pada payload yang menjadi sumber kebenaran. Verifikasi Duitku (signature HMAC-SHA256 dan whitelist IP) dipakai di adapter Duitku rilis 1.
+- **Tagihan Berulang** *(ditunda, bukan rilis 1: langganan DOIT mati, K31; rancangan sesudah rilis)* **[P0]** — Langganan fasilitas memakai fitur Recurring Billing DOIT (paket, langganan, dan event `invoice.created`). DOIT tidak menyimpan kartu dan tidak melakukan auto-debit, sehingga setiap periode sistem mengirim tautan pembayaran kepada pelanggan.
 - **QRIS Dinamis [P0]** — QR dirender di layar pelanggan atau customer display dan otomatis diperbarui saat kedaluwarsa (QR DOIT berumur sekitar 10 menit).
 - **Tunai [P0]** — Dicatat per shift kasir dan disertakan dalam rekonsiliasi kas.
 - **EDC Terintegrasi Multi-bank [P0]** — Integrasi ECR dengan EDC dari beberapa bank sekaligus melalui adapter `EdcProvider`, satu implementasi per bank:
@@ -696,7 +770,7 @@ Workstream WS-00 s.d. WS-05.
   - **Void dan refund:** void di hari yang sama dikirim ke EDC melalui ECR; refund setelah settlement mengikuti prosedur bank dengan approval.
   - **Settlement EDC:** penutupan batch EDC dipicu dari POS saat tutup hari, dan laporan settlement per bank direkonsiliasi otomatis dengan transaksi POS serta mutasi rekening, termasuk MDR per bank dan per jenis kartu.
   - **Mode standalone:** bila ECR bermasalah, kasir dapat memproses di EDC secara manual dan memasukkan nomor referensi. Mode ini wajib PIN supervisor dan transaksinya ditandai untuk dicocokkan pada rekonsiliasi.
-- **Refund [P0]** — Refund penuh atau parsial melalui gateway bila didukung, atau secara manual dengan approval.
+- **Refund [P0]** — Rilis 1: refund otomatis DOIT mati (`DOIT_REFUNDS_ENABLED=false`, K31). Refund lewat Duitku dilakukan manual oleh finance: manajer menyetujui, finance mentransfer, lalu mencatat lewat layar refund manual dengan bukti transfer dan dua orang berbeda (K16; Alur AB). Refund penuh atau parsial lewat gateway otomatis hanya bila saklar menyala dan didukung.
 - **Rekonsiliasi Settlement [P0]** — Pencocokan otomatis transaksi, biaya (MDR dan biaya layanan), dan dana yang diterima di rekening, dengan kasus untuk setiap selisih.
 
 *Kriteria penerimaan pembayaran dan EDC:*
@@ -712,7 +786,7 @@ Workstream WS-00 s.d. WS-05.
 | EDC-02 | Transaksi yang ditolak, dibatalkan, atau tidak terkonfirmasi oleh EDC tidak pernah tercatat lunas |
 | EDC-03 | Bila koneksi ECR terputus di tengah transaksi, sistem memeriksa status ke EDC sebelum mengizinkan percobaan ulang, sehingga tidak terjadi penagihan ganda |
 | EDC-04 | Setiap transaksi EDC mode standalone wajib PIN supervisor, nomor referensi, dan tanda untuk rekonsiliasi |
-| EDC-05 | Dengan internet cafe diputus, pembayaran kartu dan QRIS melalui EDC tetap tercatat di edge node dan tersinkron setelah koneksi pulih |
+| EDC-05 | *(Ditunda, bukan rilis 1: edge, K23. Rilis 1: offline hanya tunai dan EDC manual di tablet, K27.)* Dengan internet cafe diputus, pembayaran kartu dan QRIS melalui EDC tetap tercatat di edge node dan tersinkron setelah koneksi pulih |
 | EDC-06 | Laporan settlement EDC setiap bank cocok dengan transaksi POS; setiap selisih menjadi kasus rekonsiliasi |
 | EDC-07 | Integrasi mendukung minimal dua bank yang aktif bersamaan di satu outlet |
 
@@ -815,6 +889,7 @@ Workstream WS-06 s.d. WS-09.
 - **Ulasan & Keluhan [P0]** — Rating pascamakan, keluhan dengan antrean tindak lanjut, dan ringkasan ulasan (AI-11).
 
 **22. Reservasi & Event** — Pengelolaan kursi yang terencana.
+> Rilis 1: reservasi meja umum disembunyikan (K25). Pemesanan kursi WFC tetap tampil karena itu produk WFC (lihat bagian 25).
 - **Reservasi Online [P0]** — Pelanggan memilih tanggal, jam, jumlah tamu, zona, dan catatan dari website atau tautan media sosial.
 - **DP & Kebijakan [P0]** — DP melalui tautan pembayaran gateway, kebijakan pembatalan dan no-show, serta minimum spend untuk private room.
 - **Penugasan Meja [P0]** — Reservasi dipasangkan ke meja di denah dengan pencegahan bentrok.
@@ -830,6 +905,8 @@ Workstream WS-06 s.d. WS-09.
 | RSV-03 | Pembatalan mengikuti kebijakan refund yang berlaku saat reservasi dibuat |
 
 **23. Integrasi Ojek Online** — Pesanan GoFood, GrabFood, dan ShopeeFood masuk ke alur yang sama.
+> **Ditunda, bukan rilis 1** (akun mitra belum siap, K29; adapter `delivery-*` ada di kode dan mati). Isi di bawah adalah rancangan sesudah rilis.
+
 - **Adapter per Platform [P0]** — Interface `DeliveryChannel` untuk sinkronisasi menu dan harga per kanal, status buka dan tutup, status habis, penerimaan pesanan, pembaruan status, dan pembatalan.
 - **Injeksi Pesanan [P0]** — Pesanan yang diterima langsung dirutekan ke KDS dan pickup display dengan penanda kanal.
 - **Rekonsiliasi Komisi [P0]** — Pencocokan pendapatan kotor, komisi platform, dan dana yang diterima.
@@ -842,6 +919,8 @@ Workstream WS-06 s.d. WS-09.
 - **SEO Lokal [P0]** — SSR, meta tag, JSON-LD `Restaurant` beserta `Menu`, jam buka, dan lokasi, sitemap, serta tautan ke Google Business Profile.
 
 **25. Akses Fasilitas: Shower Room & WFC** — Shower room yang dipesan, dibayar, dan dibuka melalui ponsel, terpisah dari toilet umum cafe, serta pengelolaan tamu WFC dan Wi-Fi tamu.
+> **Shower room di bagian ini: ditunda, bukan rilis 1** (K28; server menolak penjualan `facilities.type=shower`; kode fasilitas tetap ada). Butir shower di bawah (konfigurasi, titik masuk, pemesanan, produk dan hak akses, add-on, tiket akses, smart lock, sesi, kebersihan, keselamatan, langganan, laporan, sarapan, dan kriteria FAC-01 sampai FAC-10) adalah rancangan sesudah rilis. Yang jalan di rilis 1: Wi-Fi Tamu dan WFC (subbagian berikutnya). WFC tidak memakai tiket akses.
+
 - **Model Generik [P0]** — Hierarki **Fasilitas** (misalnya Shower Room Legend) → **Area** (Area Pria, Area Wanita) → **Unit** (bilik). Model yang sama kelak dapat dipakai untuk locker, meeting room, atau kursi co-working tanpa perubahan arsitektur.
 - **Konfigurasi Legend [P0]** — 4 bilik: 2 di Area Pria dan 2 di Area Wanita yang terpisah secara fisik. Durasi sesi default 20 menit dan jeda pembersihan default 10 menit, keduanya dapat diubah per fasilitas. Jam operasional dapat dikonfigurasi per hari, dengan default 06.00–10.00, dan dapat diperluas sepanjang jam buka cafe.
 - **Titik Masuk [P0]** — QR di pintu masuk area shower, tautan dari QR meja, website, dan halaman member. Pemesanan wajib login dengan WhatsApp terverifikasi agar tiket terikat ke pelanggan.
@@ -870,7 +949,7 @@ Workstream WS-06 s.d. WS-09.
 - **Wi-Fi Berbasis Belanja [P0]** — 2 jam gratis per hari per akun; setiap belanja Rp30.000 menambah 1 jam secara otomatis; tier Gold dan Platinum mendapat bonus waktu harian. Pengingat dikirim 15 menit sebelum waktu habis, dengan tombol "Tambah 1 jam" yang membuka menu minuman. Saat waktu habis, kecepatan turun ke tingkat dasar tanpa diputus.
 - **Jam Ramai & Jam Sepi [P0]** — Jam ramai default 11.30–14.00 dan 18.00–21.00 pada hari kerja serta sepanjang akhir pekan: durasi gratis 1 jam, minimum spend per jam di Zona WFC, dan pengingat pesan ulang lebih sering. Pada jam sepi aturan dilonggarkan untuk mendorong kunjungan WFC.
 - **Minimum Spend per Jam [P0]** — Dipantau per sesi meja di zona yang mengaktifkannya. Tamu diingatkan secara sopan melalui ponsel, tanpa teguran langsung dari staf.
-- **Produk WFC [P0]** — Day pass WFC (sudah termasuk minuman, Wi-Fi cepat sepanjang hari, dan jaminan kursi di Zona WFC), reservasi kursi WFC per slot, dan langganan WFC bulanan. Produk ini memakai model fasilitas, slot, hak akses, dan langganan yang sama dengan shower room, dan dapat dibundel dengan langganan shower sebagai paket "Pagi Produktif".
+- **Produk WFC [P0]** — Rilis 1, berbayar dan dijual online lewat QR di HP (Duitku); kasir tidak menerima tunai/EDC dan offline ditolak (K12). Tiga produk berbagi satu klaim kursi (kursi khusus WFC, tidak bisa dijual ganda): **reservasi kursi** per slot, **day pass** (kursi sampai jam tutup hari itu, Wi-Fi cepat sepanjang hari; minuman tidak termasuk, K11), dan **pass bulanan** (kuota kunjungan, satu harga tetap per produk, K2). Produk memberi **kredit makan/minum** yang dipakai lewat tender `wfc_credit`: hanya baris makanan/minuman sesudah diskon, pajak dan service charge dibayar uang (K6). Jumlah kursi, jam buka, harga, dan target diisi Owner di layar konfigurasi WFC; selama belum lengkap penjualan mati (K1). Perubahan harga: pengusul dan penyetuju berbeda (Owner dan GM silang, K10). Pembatalan, refund, dan pembekuan pass mengikuti K3, K4, K7. Pendapatan kursi diakui saat slot mulai (K17); kredit hangus jadi pendapatan lain-lain (K18). Paket "Pagi Produktif" gugur karena shower ditunda. Di kode: `apps/api/src/routes` rute `/api/wfc`, flag `WFC_SALES_ENABLED`.
 - **Pengukuran WFC [P0]** — RevPASH (pendapatan per kursi per jam) per zona dan per jam, durasi duduk dibanding belanja per meja, okupansi zona, dan saran penyesuaian kebijakan dari Tanya AI.
 
 *Kriteria penerimaan Akses Fasilitas:*
@@ -907,7 +986,7 @@ Workstream WS-10. Payroll pertama dijalankan paralel dengan perhitungan manual s
 - **Absen dari Ponsel [P0]** — Clock-in dan clock-out dengan selfie, geofence lokasi outlet, dan pengikatan perangkat; selfie diverifikasi manual secara sampling oleh supervisor, tanpa pengenalan wajah otomatis.
 - **QR Outlet Berotasi [P0]** — Alternatif absensi dengan memindai QR yang berganti setiap 30 detik di layar outlet, untuk karyawan tanpa ponsel pribadi atau saat GPS tidak akurat.
 - **Sadar Jadwal [P0]** — Absensi dicocokkan dengan shift terjadwal untuk menghitung keterlambatan, pulang cepat, istirahat, dan lembur.
-- **Offline [P0]** — Absensi di outlet tetap tercatat melalui edge node saat internet putus.
+- **Offline** *(ditunda, bukan rilis 1: edge, K23; rilis 1 tidak punya absensi offline)* **[P0]** — Absensi di outlet tetap tercatat melalui edge node saat internet putus.
 - **Koreksi Absensi [P0]** — Pengajuan koreksi oleh karyawan dengan alasan dan approval atasan.
 - **Duty Meal [P0]** — Jatah makan karyawan dicatat per shift dan memotong stok sesuai resep.
 
@@ -1119,7 +1198,7 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 - **Self-Order Kiosk [P1]** — Mode kiosk dari aplikasi yang sama untuk area takeaway.
 - **Pre-order Pickup Online [P1]** — Pemesanan dari luar cafe untuk diambil.
 - **Menu Bahasa Inggris [P1]** — Terjemahan menu dan ruang pelanggan.
-- **QR Order Lokal Saat Offline [P1]** — Menu QR disajikan langsung dari edge node melalui Wi-Fi tamu saat internet putus.
+- **QR Order Lokal Saat Offline** *(ditunda, bergantung edge)* **[P1]** — Menu QR disajikan langsung dari edge node melalui Wi-Fi tamu saat internet putus.
 - **Integrasi Duitku [P1]** — Adapter `PaymentProvider` kedua untuk kartu kredit online, sekaligus sebagai failover gateway. E-wallet langsung dan paylater pascarilis, terpisah dari rilis pertama.
 - **DOIT Platform (Sub-merchant) [P1]** — Settlement per tenant dan komisi platform otomatis.
 - **Pengalihan Badan Usaha Legend [P1]** — Bila diputuskan, Legend didaftarkan sebagai badan usaha tersendiri di sistem dan di DOIT dengan KYC dan rekening pencairan sendiri.
@@ -1180,14 +1259,18 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 4. Saat tutup shift, kasir melakukan **blind count** kas.
 5. Sistem menampilkan **selisih**; supervisor meninjau dan menyetujui, lalu laporan tutup shift dicetak dan tersinkron ke akuntansi.
 
-### F. Alur Operasional Saat Internet Putus (WS-02)
-1. Edge node mendeteksi koneksi cloud terputus dan menampilkan **status offline** di semua perangkat staf.
-2. Halaman QR pelanggan menampilkan ajakan **memesan melalui waiter**.
-3. Waiter memakai **captain order**; KDS, expo, dan cetak tetap berjalan lokal.
-4. Pembayaran memakai **tunai**, serta **kartu dan QRIS melalui EDC** yang tetap terhubung ke POS lewat jaringan lokal.
-5. Router beralih ke **jalur 4G** bila tersedia; bila koneksi pulih, seluruh event **tersinkron** otomatis dan dashboard diperbarui.
+### F. Alur Kasir Saat Internet Putus (rilis 1, cloud saja)
+1. Tablet kasir mendeteksi koneksi ke cloud terputus dan menampilkan **status offline**; kasir membuka layar POS offline (`/pos-offline`).
+2. Halaman QR pelanggan memerlukan internet; pelanggan diarahkan **memesan di kasir**.
+3. Kasir hanya menerima **tunai** dan **EDC manual** (nomor referensi diketik, PIN supervisor). Poin, voucher, DP, dan QRIS tidak tersedia (K27).
+4. Transaksi disimpan di **antrean lokal** tablet (IndexedDB) dengan nomor struk seri awalan per perangkat; struk dicetak dari tablet.
+5. Router beralih ke **jalur 4G** bila tersedia. Saat online kembali, tablet **mengirim ulang** antrean (`pos-offline-batch`) tanpa duplikasi, dan transaksi EDC manual ditandai untuk dicocokkan saat rekonsiliasi.
+
+> **Ditunda, bukan rilis 1** (edge node, K23; rancangan sesudah rilis): edge node mendeteksi koneksi cloud terputus; waiter memakai captain order; KDS, expo, dan cetak tetap berjalan lokal; kartu dan QRIS melalui EDC tetap terhubung ke POS lewat jaringan lokal; saat koneksi pulih seluruh event tersinkron dari edge.
 
 ### G. Alur Pesanan Ojek Online (WS-08)
+> **Ditunda, bukan rilis 1** (GoFood, GrabFood, ShopeeFood tidak di rilis 1; adapter ada dan mati, K29; rancangan sesudah rilis).
+
 1. Pesanan GoFood, GrabFood, atau ShopeeFood diterima melalui **adapter** (atau dicatat manual oleh kasir sampai integrasi aktif).
 2. Pesanan dirutekan ke **KDS** dengan penanda kanal dan nomor pesanan platform.
 3. Setelah siap, nomor tampil di **pickup display**; pengemudi mengambil pesanan.
@@ -1267,9 +1350,10 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 2. Super Admin membuat **tenant**, memilih paket, feature flag, kuota karyawan dan outlet, serta plafon biaya.
 3. Super Admin menunjuk **admin pertama** tenant.
 4. Admin tenant membuat **brand** dan **outlet**, menghubungkan integrasi (gateway, WhatsApp, ojek online), lalu mengimpor menu.
-5. Edge node outlet baru didaftarkan dan disinkronkan.
+5. Edge node outlet baru didaftarkan dan disinkronkan (ditunda, bukan rilis 1: K23).
 
 ### S. Alur Pelanggan Memesan Shower Room Sekali Pakai (WS-09)
+> **Ditunda, bukan rilis 1** (shower, K28; server menolak penjualan shower; rancangan sesudah rilis).
 1. Pelanggan yang baru selesai berolahraga memindai **QR di pintu masuk area shower**.
 2. Pelanggan **login dengan WhatsApp** (atau email dan Google lalu menautkan WhatsApp).
 3. Pelanggan memilih **Area Pria** atau **Area Wanita**, lalu memilih **masuk sekarang** atau slot berikutnya, serta add-on yang tersedia (misalnya handuk).
@@ -1280,6 +1364,7 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 8. Halaman tiket menawarkan **menu sarapan**; pesanan dapat langsung dikirim ke meja atau pickup.
 
 ### T. Alur Paket Sarapan + Shower dan Minimum Belanja (WS-09)
+> **Ditunda, bukan rilis 1** (shower, K28; rancangan sesudah rilis).
 1. Pelanggan memesan **Paket Sarapan + Shower** melalui QR order di meja, atau berbelanja F&B melewati **ambang minimum belanja**.
 2. Setelah pesanan lunas, sistem menerbitkan **hak akses shower** ke akun pelanggan, berlaku sampai jam operasional shower berakhir.
 3. Pelanggan membuka **Fasilitas Saya** di halaman member, memilih area dan slot, lalu **menukar hak akses** tanpa pembayaran tambahan.
@@ -1287,6 +1372,7 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 5. Bila pesanan sumber di-refund sebelum dipakai, hak akses **dibatalkan otomatis**.
 
 ### U. Alur Langganan Shower Bulanan (WS-09)
+> **Ditunda, bukan rilis 1** (shower, K28; langganan DOIT mati, K31; rancangan sesudah rilis).
 1. Pelanggan membuka **Langganan Shower** di halaman member, memilih paket (misalnya 20 sesi per bulan), dan membaca ketentuannya.
 2. Pelanggan membayar **tagihan pertama**; langganan aktif dan kuota periode berjalan tersedia.
 3. Setiap kali datang, pelanggan memesan slot dan sistem **memotong satu kuota**.
@@ -1295,6 +1381,7 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 6. Pelanggan dapat **menjeda** atau **berhenti** berlangganan dari halaman member.
 
 ### V. Alur Darurat di Bilik Shower (WS-09)
+> **Ditunda, bukan rilis 1** (shower, K28; rancangan sesudah rilis).
 1. Pelanggan menekan **tombol darurat** di dalam bilik, atau tombol bantuan di layar tiket.
 2. Edge node mengirim **notifikasi darurat** ke attendant dan supervisor bertugas melalui jaringan outlet, tanpa bergantung pada internet.
 3. Attendant mendatangi bilik dan, bila diperlukan, membuka pintu dengan **kunci mekanik**.
@@ -1303,7 +1390,7 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 ### W. Alur Pelanggan Membayar di Kasir dengan EDC (WS-05)
 1. Pelanggan memesan di kasir; kasir memasukkan pesanan di POS dan memilih **Bayar dengan EDC**.
 2. Kasir memilih metode **kartu** atau **QRIS** dan terminal EDC bank yang dipakai (default sesuai pengaturan outlet).
-3. POS mengirim **nominal** ke EDC melalui EDC agent; layar POS menampilkan status menunggu.
+3. POS mengirim **nominal** ke EDC melalui aplikasi Android EDC Bridge di tablet kasir dan agen cloud (rilis 1; dinyalakan per bank, K24); layar POS menampilkan status menunggu. Bila ECR bank belum aktif, kasir memakai **EDC manual**: nominal diketik di EDC, nomor referensi dicatat di POS.
 4. Pelanggan menempelkan, menggesek, atau memasukkan kartu dan PIN, atau memindai **QRIS** yang tampil di EDC.
 5. EDC mengirim hasil ke POS: bila **disetujui**, transaksi tercatat lunas beserta approval code dan struk tercetak; bila **ditolak**, kasir dapat mencoba metode lain.
 6. Saat tutup hari, POS memicu **settlement batch** EDC setiap bank, dan hasilnya direkonsiliasi otomatis.
@@ -1324,17 +1411,38 @@ Dikerjakan setelah operasional stabil. Spesifikasi rinci disusun dan disetujui s
 5. Bila pelanggan menolak kedua pilihan, supervisor dapat membuka **refund manual** dengan approval dan alasan tertulis.
 
 ### Z. Alur Pesan Shower Sekaligus Sarapan (WS-09)
+> **Ditunda, bukan rilis 1** (shower, K28; rancangan sesudah rilis).
 1. Pelanggan memesan shower dan menambahkan **menu sarapan** di halaman yang sama, lalu memilih meja atau pickup.
 2. Setelah pembayaran lunas, tiket akses terbit dan pesanan sarapan **ditahan**.
 3. Beberapa menit sebelum sesi berakhir, sesuai waktu persiapan menu, pesanan **dikirim otomatis** ke dapur.
 4. Saat pelanggan keluar dari shower, sarapan sudah **siap** di meja atau di pickup.
+
+### AA. Alur Tamu WFC Membeli Day Pass, Kursi, atau Bulanan lewat QR dan Memakai Kredit (WS-09)
+Syarat: Owner sudah mengisi angka bisnis WFC (K1, K2); selama belum, penjualan mati dan halaman menampilkan "Segera hadir". Kasir tidak menerima tunai atau EDC untuk WFC dan offline ditolak (K12).
+1. Tamu memindai **QR di outlet**, membuka halaman WFC di ponsel, dan login sebagai member.
+2. Tamu memilih produk: **reservasi kursi** (satu slot), **day pass** (kursi sampai jam tutup hari itu), atau **pass bulanan** (kuota kunjungan; satu harga tetap per produk, K2).
+3. Server menahan kursi (hold) dan membuat tautan pembayaran **Duitku** (link 30 menit, hold 45 menit). Harga = biaya kursi + kredit makan/minum, nominal ditentukan server.
+4. Setelah webhook lunas terverifikasi, pass terbit. Uang tercatat sebagai uang muka pelanggan sampai slot mulai; biaya kursi diakui saat slot mulai (K17). Bayar sesudah hold lepas tidak menghidupkan kursi dan diajukan refund penuh.
+5. Saat datang, staf **check-in** tamu dari daftar hari ini. Wi-Fi mengikuti masa aktif pass dan tamu bebas dari minimum belanja Wi-Fi (K5). Kursi yang tidak dipakai melewati batas no-show dilepas.
+6. Kredit aktif setelah check-in. Tamu membayar menu dengan tender **kredit WFC**: hanya baris makanan/minuman sesudah diskon; pajak dan service charge dibayar uang (K6). Kredit tidak jadi uang, tidak untuk poin, dan hangus dicatat sebagai pendapatan lain-lain (K18).
+7. Pembatalan: refund penuh sampai 24 jam sebelum slot; kurang dari itu hangus; bulanan tidak bisa direfund sesudah kunjungan pertama; outlet yang membatalkan: refund penuh (K3). Refund lewat Alur AB.
+
+### AB. Alur Refund Manual oleh Finance, Dua Orang, Bukti Transfer (WS-05)
+Dipakai bila refund otomatis tidak tersedia: refund DOIT mati (K31), refund lewat Duitku, atau penyedia macet (K16).
+1. Finance membuka layar **refund manual** (kartu 1259) dan memilih transaksi. Sistem membatasi nominal sesuai sisa yang boleh dikembalikan; porsi kredit WFC tidak pernah dikembalikan sebagai uang (K7).
+2. Finance **mengusulkan** refund dengan alasan dan mengunggah **bukti transfer**. Bukti wajib.
+3. Orang kedua yang **berbeda** dari pengusul menyetujui. Pengusul tidak boleh menyetujui sendiri.
+4. Finance mentransfer uang ke tamu di luar sistem, lalu sistem **mencatat** refund dan jurnalnya. Pada pass bulanan, refund membekukan pass (K4).
+5. Refund DP yang sudah dikembalikan di luar kasir tetap ditolak di kasir (K8).
 
 ---
 
 ## 5. Architecture
 
 ### Gambaran Sistem
-Platform dibangun sebagai **satu monorepo multi-tenant** yang berjalan di dua lapisan: **cloud** (sumber kebenaran seluruh tenant) dan **edge node** di setiap outlet (sumber kebenaran sementara untuk operasional yang sedang berjalan).
+Platform dibangun sebagai **satu monorepo multi-tenant**. Rilis 1 berjalan **cloud saja**: tablet kasir, dapur, dan perangkat lain langsung ke server cloud (sumber kebenaran seluruh tenant), tanpa kotak di outlet (K23). Tablet kasir punya antrean offline terbatas (tunai dan EDC manual) yang dikirim ulang saat online. Lapisan **edge node** di setiap outlet (sumber kebenaran sementara untuk operasional yang sedang berjalan) ditunda; rancangannya tetap di bawah, dan kodenya mati lewat saklar.
+
+**Infrastruktur rilis 1:** satu VPS di Jakarta, 4 vCPU dan 8 GB RAM (K35). Satu `compose` (`deploy/single-vm/compose.yaml`) menjalankan postgres, migrate, provision-roles, api, web, worker, clamav (pemindai PDF), dan caddy (TLS dan reverse proxy, `deploy/caddy`). Backup memakai pgBackRest ke dua tempat terenkripsi (S3 di penyedia VPS dan satu tempat lain di luar penyedia itu), dengan latihan pemulihan sebelum buka (K36, `deploy/backup`). Monitoring: Sentry dan `deploy/monitoring/check.mjs`. Deploy lewat `deploy/single-vm/deploy.sh` dan `docs/deploy/runbook-founder.md`.
 
 - **Frontend (TanStack Start, mode SSR)** — Area rute:
   - publik (website brand dan menu, SSR dengan CDN cache);
@@ -1356,7 +1464,7 @@ Platform dibangun sebagai **satu monorepo multi-tenant** yang berjalan di dua la
   - Analitik & Metrik, Tools (dipakai Tanya AI dan MCP), AI Gateway, MCP Server, Notifikasi, dan Audit.
 
   Seluruh otorisasi ditegakkan di lapisan ini, dan setiap koneksi database membawa konteks tenant untuk RLS.
-- **Edge Node (per outlet)** — Image Docker yang sama dalam mode edge. Isinya:
+- **Edge Node (per outlet)** *(ditunda, bukan rilis 1: cloud saja, K23; opsional sesudah rilis, dibuka bila founder memutuskan mini PC)***:** Image Docker yang sama dalam mode edge. Isinya:
   - API operasional, PostgreSQL lokal, server WebSocket, print agent, EDC agent, Wi-Fi agent, mesin order pacing, dan lock agent untuk smart lock;
   - agen sinkronisasi dua arah dengan cloud.
 
@@ -1374,7 +1482,7 @@ Platform dibangun sebagai **satu monorepo multi-tenant** yang berjalan di dua la
 - **PostgreSQL** — Data relasional dengan RLS per tenant, partisi berdasarkan waktu untuk tabel transaksi besar, materialized view untuk metrik, full-text search (`pg_trgm`, `unaccent`), `pgvector` untuk retrieval pustaka SOP, serta antrean job.
 - **Object Storage (kompatibel S3)** — Bucket publik untuk foto menu dan aset brand; bucket privat untuk dokumen karyawan, selfie absensi, bukti pembelian, slip gaji, dan laporan. Seluruh key diawali `tenant_id` dan diakses dengan signed URL.
 - **CDN & Reverse Proxy** — TLS otomatis untuk custom domain, page cache untuk halaman publik, image cache, rate limit, dan proteksi bot dasar.
-- **Adapter Eksternal** — `PaymentProvider` (DOIT saat rilis, Duitku pada P1), `MessagingProvider` (WhatsApp Cloud API), email transaksional, web push (VAPID), `DeliveryChannel` (GoFood, GrabFood, ShopeeFood), `EdcProvider` (ECR per bank, dipanggil dari edge node), `WifiProvider` (controller Wi-Fi melalui RADIUS atau API), `LockProvider` (vendor smart lock, dipanggil dari edge node), penyedia LLM dan embedding, serta penyedia peta untuk geofence.
+- **Adapter Eksternal** — `PaymentProvider` (Duitku di rilis 1; DOIT untuk pembayaran, refund dan langganan DOIT mati), `MessagingProvider` (KirimDev untuk WhatsApp, bukan WhatsApp Cloud API), email transaksional, web push (VAPID), pemindai berkas ClamAV, `DeliveryChannel` (GoFood, GrabFood, ShopeeFood; ditunda, mati), `EdcProvider` (ECR per bank; rilis 1 lewat EDC Bridge Android di tablet kasir dan agen cloud, bukan edge), `WifiProvider` (controller Wi-Fi melalui RADIUS atau API), `LockProvider` (vendor smart lock; ditunda bersama shower), penyedia LLM dan embedding, serta penyedia peta untuk geofence.
 - **MCP Server** — Endpoint Streamable HTTP dengan OAuth 2.1 yang memakai katalog tools yang sama dengan Tanya AI.
 
 **Peta situs dan strategi render** (contoh untuk domain brand Legend dan domain platform):
@@ -1385,22 +1493,23 @@ Platform dibangun sebagai **satu monorepo multi-tenant** yang berjalan di dua la
 | `/menu` | Menu online | SSR, cache, purge saat menu berubah | Ya |
 | `/reservasi` | Formulir reservasi | SSR, tanpa cache data ketersediaan | Ya |
 | `/t/[token]` | QR order sesi meja | SSR dinamis, `Cache-Control: private` | Tidak (`noindex`) |
-| `/f/[facility]` | Pemesanan shower room dari QR fasilitas | SSR dinamis, data ketersediaan tanpa cache | Tidak (`noindex`) |
-| `/member/fasilitas/*` | Tiket akses, hak akses, dan langganan | Dinamis, terotorisasi | Tidak |
-| `/fasilitas/*` | Papan status bilik dan checklist kebersihan staf | Dilayani edge node | Tidak |
-| `/wifi` | Captive portal Wi-Fi tamu | Dilayani edge node, `no-store` | Tidak |
-| `/operasional/*` | Checklist, log suhu, label prep, perawatan, dan serah terima shift | Dilayani edge node | Tidak |
+| `/f/[facility]` | Pemesanan shower room dari QR fasilitas (ditunda, bukan rilis 1: shower, K28) | SSR dinamis, data ketersediaan tanpa cache | Tidak (`noindex`) |
+| `/member/fasilitas/*` | Tiket akses, hak akses, dan langganan (shower ditunda) | Dinamis, terotorisasi | Tidak |
+| `/fasilitas/*` | Papan status bilik dan checklist kebersihan staf (shower ditunda) | Rilis 1: cloud. Rancangan awal: edge node | Tidak |
+| `/wifi` | Captive portal Wi-Fi tamu | Rilis 1: cloud, `no-store`. Rancangan awal: edge node | Tidak |
+| `/operasional/*` | Checklist, log suhu, label prep, perawatan, dan serah terima shift | Rilis 1: cloud. Rancangan awal: edge node | Tidak |
 | `/member/*` | Halaman member pelanggan | Dinamis, terotorisasi | Tidak |
 | `/masuk`, `/masuk/email`, `/masuk/google` | Login pelanggan dan staf | Dinamis, `no-store` | Tidak |
-| `/pos/*` | POS dan captain order | Dilayani edge node | Tidak |
-| `/kds/*`, `/expo`, `/pickup` | Dapur dan display | Dilayani edge node | Tidak |
+| `/pos/*` | POS dan captain order | Rilis 1: dilayani cloud. Rancangan awal: edge node | Tidak |
+| `/pos-offline` | POS offline di tablet (tunai dan EDC manual, antrean IndexedDB) | Rilis 1: cloud, dikirim ulang lewat `pos-offline-batch` | Tidak |
+| `/kds/*`, `/expo`, `/pickup` | Dapur dan display | Rilis 1: dilayani cloud. Rancangan awal: edge node | Tidak |
 | `/kelola/*` | Dashboard manajemen | Dinamis, terotorisasi, MFA | Tidak |
 | `/owner/*` | Dashboard owner | Dinamis, terotorisasi, MFA | Tidak |
 | `/shareholder/*` | Dashboard shareholder | Dinamis, terotorisasi, MFA | Tidak |
 | `/karyawan/*` | HRIS PWA | Dinamis, terotorisasi | Tidak |
 | `/platform/*` | Panel Super Admin | Dinamis, terotorisasi, MFA | Tidak |
 | `/mcp` | MCP Server | Endpoint OAuth 2.1 | — |
-| `/api/webhooks/doit`, `/api/webhooks/whatsapp`, `/api/webhooks/delivery/[platform]` (ditambah `/api/webhooks/duitku` pada P1) | Webhook eksternal | Verifikasi tanda tangan, idempoten | — |
+| `/api/webhooks/payments/duitku/:tenantId` (rilis 1), `/api/webhooks/payments/doit/:tenantId`, `/api/webhooks/whatsapp` (KirimDev), `/api/webhooks/delivery/*` (mati, K29). Dipasang di `apps/api/src/app.ts` | Webhook eksternal | Verifikasi tanda tangan, idempoten | — |
 | `/sitemap.xml`, `/robots.txt`, `/manifest.webmanifest` | Infrastruktur SEO dan PWA | Dibuat worker per brand | — |
 
 ### Diagram Arsitektur (Sequence)
@@ -1414,11 +1523,12 @@ sequenceDiagram
     participant F as Frontend SSR
     participant B as Backend Cloud
     participant D as PostgreSQL Cloud
-    participant E as Edge Node Outlet
+    participant E as Edge Node Outlet (ditunda)
+    participant T as Tablet Kasir
     participant K as KDS dan Printer
-    participant G as Gateway DOIT
-    participant L as Smart Lock
-    participant WA as WhatsApp Cloud API
+    participant G as Gateway Duitku
+    participant L as Smart Lock (ditunda)
+    participant WA as WhatsApp (KirimDev)
     participant AI as Penyedia AI
 
     Note over P,AI: Alur 1 - QR order dengan bayar di muka
@@ -1437,17 +1547,17 @@ sequenceDiagram
     G->>B: Webhook pembayaran lunas
     B->>B: Verifikasi tanda tangan dan idempotensi
     B->>D: Tandai lunas dan buat event pesanan
-    B->>E: Teruskan pesanan melalui koneksi persisten
-    E->>K: Rutekan item per stasiun dan cetak fallback bila perlu
-    E-->>B: Konfirmasi diterima
+    B->>K: Rutekan item per stasiun (rilis 1: langsung dari cloud; cetak dari tablet)
+    K-->>B: Konfirmasi diterima
     B-->>P: Status pesanan diproses
+    Note over E: Rancangan edge (ditunda): B meneruskan pesanan ke E lewat koneksi persisten, E merutekan ke K
 
-    Note over P,AI: Alur 2 - Operasional saat internet putus
-    S->>E: Captain order dan pembayaran tunai
-    E->>K: Tiket ke stasiun
-    E->>E: Simpan event di outbox lokal
-    E-->>B: Sinkron event setelah koneksi pulih
-    B->>D: Terapkan event secara idempoten
+    Note over P,AI: Alur 2 - Kasir offline di tablet (rilis 1)
+    S->>T: Pesanan dengan tunai atau EDC manual
+    T->>T: Simpan di antrean lokal (IndexedDB)
+    T-->>B: Kirim ulang antrean setelah koneksi pulih (pos-offline-batch)
+    B->>D: Terapkan secara idempoten
+    Note over E: Rancangan edge (ditunda): captain order, KDS, dan cetak lokal lewat E, sinkron event setelah koneksi pulih
 
     Note over P,AI: Alur 3 - Login pelanggan dengan WhatsApp
     P->>F: Tekan Masuk dengan WhatsApp
@@ -1474,7 +1584,7 @@ sequenceDiagram
     F->>B: Eksekusi aksi oleh service domain
     B->>D: Ubah data dan catat audit log
 
-    Note over P,AI: Alur 5 - Akses shower room
+    Note over P,AI: Alur 5 - Akses shower room (ditunda, bukan rilis 1: shower dan edge, K28 dan K23)
     P->>F: Scan QR fasilitas dan pilih area serta slot
     F->>B: Cek ketersediaan bilik dan hak akses pelanggan
     B->>G: Buat payment intent bila belum memiliki hak akses
@@ -1491,6 +1601,8 @@ sequenceDiagram
 ```
 
 ### Catatan Implementasi Arsitektur
+Catatan tentang edge node, WebSocket di edge, dan akses fasilitas shower di bawah adalah rancangan sesudah rilis (ditunda, K23 dan K28). Rilis 1 memakai jalur cloud.
+
 - **Isolasi berlapis:**
   - Middleware menentukan `tenant_id` dari domain atau token.
   - Setiap transaksi database menetapkan konteks tenant (`SET LOCAL`) untuk RLS.
@@ -1531,6 +1643,8 @@ sequenceDiagram
 ---
 
 ## 6. Database Schema
+
+> **Skema yang benar** adalah migrasi di `apps/api/drizzle` (terakhir 0554 di `int/rc2`) dan definisi di `apps/api/src/db/schema`. Tabel dan diagram ER di bawah adalah rancangan awal (Oktober 2026); bila berbeda dari kode, kode yang benar. Tabel edge (misalnya `EDGE_NODES`, kolom `edge_node_id`) dan tabel akses shower adalah rancangan yang ditunda (K23, K28). Tabel WFC (kursi, reservasi kursi, pass, kredit, konfigurasi bisnis) tidak ada di rancangan ini; lihat migrasi.
 
 Berikut tabel-tabel yang dibutuhkan beserta kolom penting, tipe data, dan kegunaannya. Seluruh ID memakai UUID (event operasional memakai ULID agar terurut), timestamp memakai `TIMESTAMPTZ` (ditampilkan dalam Asia/Jakarta), dan nominal uang disimpan sebagai `BIGINT` rupiah. Kuantitas bahan disimpan sebagai `NUMERIC(14,4)` dalam satuan dasar. Nama tabel, kolom, dan nilai status memakai bahasa Inggris snake_case.
 
@@ -2344,12 +2458,12 @@ Proyek ini dibangun di atas template **"Starter Monorepo" v0.1.0 (NgodingPakeAI)
 | ORM & migrasi | Mengikuti bawaan template (misalnya Drizzle) | Migrasi tunggal untuk cloud dan edge |
 | Validasi & kontrak | Zod di shared package | Satu definisi schema untuk frontend, backend, edge, dan MCP |
 | Background job | Library antrean berbasis PostgreSQL (misalnya pg-boss) | Tidak menambah layanan baru; job idempoten dan tahan restart |
-| Realtime | WebSocket di edge node dan PostgreSQL LISTEN/NOTIFY dengan WebSocket atau SSE di cloud | Pembaruan pesanan, KDS, dan dashboard ≤ 2 detik |
+| Realtime | PostgreSQL LISTEN/NOTIFY dengan WebSocket atau SSE di cloud (rilis 1); WebSocket di edge node ditunda; PostgreSQL LISTEN/NOTIFY dengan WebSocket atau SSE di cloud | Pembaruan pesanan, KDS, dan dashboard ≤ 2 detik |
 | Sinkronisasi edge | Outbox event append-only dengan ULID dan kursor sinkronisasi | Aman diulang, tanpa duplikasi, mudah diaudit |
 | Print agent | Layanan Node.js di edge node yang mengirim perintah ESC/POS ke printer jaringan atau USB | Browser tidak dapat mencetak senyap ke printer thermal |
 | Isolasi tenant | PostgreSQL RLS dengan `SET LOCAL` konteks tenant per transaksi, ditambah tenant middleware | Pertahanan berlapis terhadap kebocoran |
 | Payment gateway | Adapter `PaymentProvider` dengan implementasi DOIT saat rilis (Bearer API key, header `Idempotency-Key`, webhook `PayBridge-Signature`, Recurring Billing); implementasi Duitku (signature HMAC-SHA256, callback form-urlencoded, whitelist IP) pada P1 | Multi-gateway, routing per metode, dan failover setelah gateway kedua aktif |
-| Wi-Fi tamu | Adapter `WifiProvider` dan Wi-Fi agent di edge node, melalui RADIUS atau API controller vendor terpilih | Kuota per akun, batas bandwidth, dan walled garden |
+| Wi-Fi tamu | Adapter `WifiProvider` (Wi-Fi agent di edge node ditunda; rilis 1 tanpa vendor = provider null), melalui RADIUS atau API controller vendor terpilih | Kuota per akun, batas bandwidth, dan walled garden |
 | EDC | Adapter `EdcProvider` per bank dan EDC agent di edge node, mengikuti spesifikasi ECR masing-masing bank (umumnya melalui LAN) | Kasir tidak mengetik ulang nominal; status lunas berasal dari respons EDC |
 | Smart lock | Adapter `LockProvider` dan lock agent di edge node, mengikuti API atau protokol jaringan lokal vendor terpilih | Kredensial berjangka diverifikasi lokal, tetap berfungsi tanpa internet |
 | Penguncian slot | PostgreSQL exclusion constraint dengan `tstzrange` (ekstensi `btree_gist`) | Slot bilik tidak pernah bertumpuk |
@@ -2362,7 +2476,7 @@ Proyek ini dibangun di atas template **"Starter Monorepo" v0.1.0 (NgodingPakeAI)
 | Dokumen | Template HTML yang dirender ke PDF dan PNG di worker | Struk, PO, slip gaji, laporan, dan pernyataan distribusi |
 | Pemrosesan gambar | Library `sharp` di worker | Foto menu, selfie absensi, dan bukti, dengan pembersihan EXIF |
 | Object storage | Kompatibel S3 di region Jakarta | Bucket publik dan privat terpisah, key berprefiks `tenant_id` |
-| Backup | WAL archiving (misalnya pgBackRest atau WAL-G) ke lokasi terpisah, ditambah snapshot edge setiap 15 menit | RPO cloud ≤ 5 menit |
+| Backup | WAL archiving (misalnya pgBackRest atau WAL-G) ke lokasi terpisah. Rilis 1: pgBackRest ke dua repo terenkripsi (K36). Snapshot edge setiap 15 menit ditunda bersama edge | RPO cloud ≤ 5 menit |
 | Reverse proxy & CDN | Caddy di Docker dan CDN | TLS otomatis untuk custom domain dan page cache publik |
 | Analitik web | Analitik cookieless self-hosted (misalnya Umami) | Ramah privasi |
 | UI & design system | Tailwind CSS dan shadcn/ui (berbasis Radix) dengan design token sebagai CSS variables | Komponen aksesibel yang disalin ke repo; mendukung tema per tenant, mode terang dan gelap, serta tiga mode kepadatan |

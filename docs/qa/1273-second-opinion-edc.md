@@ -1,0 +1,23 @@
+# Second opinion Area B: EDC otomatis + manual (1273, 27 Nov)
+
+Dasar: legend-rc1 int/rc2 eeea81fcf, baca saja (tanpa test/tsc/build). Reviewer Claude segar, belum dibandingkan dengan docs/qa/1272-*.
+
+## Hasil: LULUS dengan catatan (tidak ada P1; 1 P2 operasional, bukan kehilangan uang)
+
+Tidak ditemukan jalur yang mencatat lunas tanpa bukti di luar keputusan founder X1 (slip manual tanpa PIN, dijaga rekonsiliasi H+1), membayar pihak lebih, atau membocorkan token/PAN/rahasia BCA.
+
+## P2
+1. Slip sah bisa ditolak tanpa jalan keluar. `apps/api/src/services/pos-edc-standalone.ts:140-156` menolak nomor slip yang pernah dipakai di seluruh tenant (semua outlet, tanpa batas waktu). Override supervisor tidak menolong karena cek ini jalan sebelum override, dan kunci unik `standalone:slip:<ref>` (:203) juga menolak. Ini bertentangan dengan komentar di :25 ("look-alike only costs a supervisor"). Skema menerima 6 karakter (`packages/shared/src/pos/endpoints.ts:334`), jadi kasir yang mengetik TRACE/APPR 6 digit (berulang antar terminal/outlet) akan kena tolak. Skenario: kartu tamu sudah terdebit, tagihan tidak bisa dicatat EDC manual. Kasir lalu mencatat tunai tanpa uang masuk, sehingga laci kurang dan uang bank tidak tercatat. Saran: wajib RRN 12 digit (label UI "REF NO"), batasi cek per bank + jendela waktu, atau izinkan override supervisor dengan flag tetap menyala.
+
+## P3
+2. Flag X1 mengunci tagihan sampai H+1. `pos-edc-standalone.ts:217` selalu `needs_reconciliation=true`, dan `pos-order-support.ts:457` menganggapnya "EDC request open". Akibatnya void pesanan/item pada tagihan yang belum selesai ditolak (`pos-order.service.ts:1936,2170`) sampai keuangan mencocokkan. Belum ada test. Perlu dipastikan memang disengaja.
+3. Approved ECR yang tidak muncul di settlement tidak pernah dialarmkan. Alarm overdue hanya untuk baris ber-flag dengan tender hidup (`edc-reconciliation-alert.ts:219-228`). Impor CSV hanya menghapus flag (`edc-settlement-import.service.ts:449`). Satu-satunya bukti "approved" ECR adalah jawaban tablet (`cloud-runtime.ts:1063`), jadi tablet root yang memegang token bisa memalsukan approved. Kasus ini hanya tampak sebagai selisih di Tutup Hari (`pos-day-edc-settlement.ts:44`). Sekarang belum aktif (codec produksi kosong, `bridge-codec.ts:117`). Wajib ditutup sebelum codec bank pertama: alarm "approved tanpa baris settlement H+1".
+4. Status "lunas dari slip" pada charge f1mmf menghapus flag tanpa cek bank, dan tagihan selisih tidak ikut di Tutup Hari (`order-recovery-charge-pos-resolve.ts:279-296`). Belum aktif di cloud karena start memakai `getEdgeEdcAgent()` saja (`order-recovery-charge-pos-edc.ts:132`), sehingga kartu untuk charge selalu 503 di cloud. Perbedaan dengan `resolveEdcAgent` ini perlu diputuskan.
+5. Tebakan BCA-DOC: inquiry selalu `transType` kartu (`bca-cloud-provider.ts:243`), sehingga sale QRIS selalu berakhir unknown+flag. 404/429 dianggap declined sebelum diproses (:82), padahal bila BCA ternyata sudah meneruskan ke terminal, bisa terjadi sale kedua. Wajib diverifikasi dengan dokumen ECR BCA sebelum kredensial diisi.
+6. Rate limit pairing per IP memakai `req.ip` (`public-rate-limit.ts:190`). Di belakang proxy tanpa trust proxy, semua tablet berbagi satu slot, sehingga 5 kode salah per 15 menit memblokir pairing semua outlet. Ini DoS, bukan pembobolan. Cek konfigurasi proxy.
+
+## Sudah dicek, aman
+Kode pasang: 8 karakter crypto, HMAC, kedaluwarsa 10 menit, sekali pakai di bawah row lock, kunci setelah 5 kali salah, token diganti. Renewal 30 detik mencocokkan tokenHash, jadi token lama terputus juga di proses lain. Token terikat device/tenant/outlet dari DB. Lease hanya untuk terminal outlet perangkat. Hasil dicocokkan device+terminal+op+trace, dan replayOf harus perintah sendiri. Sesudah dikirim, keraguan selalu unknown, tidak pernah failed, termasuk di BCA. not_found BCA tanpa batch tetap unknown. Evidence di-parse ulang lewat skema (tanpa PAN). Log tidak memuat token/body/signature, header authorization diredaksi. CSV: fail closed, cocok per outlet+bank+TID+RRN+nominal, void/dua nominal/klaim ganda menahan, butuh MFA + payment.reconcile. Nominal X1 dari server. Pindah terminal ditolak selama ada sale terbuka. Void EDC tidak punya pemanggil server (void salah terminal tidak bisa terjadi lewat API).
+
+## Belum dicek
+Kode Kotlin Android (hanya dokumen desain), inti agent.ts E1-E7 (review lama), SQL migrasi 0539/0541/0543 (RLS, fungsi SECURITY DEFINER resolve token/kode), UI 416f4bbda/f1mmf/wasr7.25, skrip signing 1bef040c9, konfigurasi trust proxy, perbandingan dengan review 1272. Tidak ada test yang dijalankan.

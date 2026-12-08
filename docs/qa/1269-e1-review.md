@@ -1,0 +1,25 @@
+===== ae2ea0a0cf5330b98
+**Putusan: BELUM GABUNG. P1 nol, dua P2 kecil (Sonnet), lalu GABUNG tanpa review ulang penuh; cukup cek diff P2. Review baca saja, test tidak saya jalankan.**
+1. **P2-1 pajak sesudah rewind:** `apps/api/src/edge/catalog-puller.ts:1028` menutup kesegaran saat replay terbuka hanya untuk `promotions`. Versi pajak/service yang sudah hilang di cloud tetap `published` di edge dan dapat menang (`resolveTaxSettings` memilih versi terbaru) sampai penonaktifan dua langkah, yang bisa tertunda lama bila cloud belum di-restamp. Akibatnya pajak edge != cloud, tanpa penahanan.
+2. **P2-2 runbook:** `docs/deployment.md:486`, daftar `rewind` tak memuat 12 stream v4 dan `epoch` tak memuat 3 stream pajak. Restore yang mengikuti runbook tidak me-rewind pajak bila kursor tak ditolak cloud. `edge-catalog-restamp-list.test.ts` hanya memeriksa daftar restamp.
+3. **P3-1:** meja yang sedang dipakai di edge langsung `inactive` (`apps/api/src/services/edge-catalog-documents.ts:131-136`); saat sesi ditutup ia kembali `dirty/available`, jadi keputusan cloud hilang. Test v4 mengunci perilaku ini.
+4. **P3-2:** tarikan pajak terputus di tengah halaman (>100 baris) menahan sales hanya sesudah restart, proses berjalan tetap menjual. Matriks `approval_policies` belum turun = tier tutup shift dilewati (izin supervisor tetap wajib; status quo).
+5. **9 ekspektasi lama:** tidak ada bug asli tertutup. Versi 3->4, penyempitan ke `CATALOG_LINK_STREAMS`, `tax_rules` kini stream sah, dan `TAX_NOT_SYNCED` mendahului 24 jam semuanya sesuai desain. Catatan: `edge-catalog-gate-runtime.test.ts` menyemai pajak T0, jadi judul "new edge is not held at boot" menyesatkan; perilaku asli diuji terpisah.
+6. **Lolos (baca kode):** v2/v3 tak menerima event dokumen dan dijawab versinya; cloud lama = `CATALOG_CLOUD_OUTDATED`, jual ditahan; outlet lain ditolak sehalaman, `edge_catalog_tombstones` RLS tenant + filter outlet; QR/hash tak turun; stamp lokal di-reset saat tarikan pertama. Test rupiah memakai `zoneId: null`, jadi service per zona belum dibuktikan.
+7. **Risiko urutan:** edge masih melayani tulis `/api/floor` dan `/kitchen` (stamp lokal menutupi cloud, termasuk service zona); hanya tertutup allowlist E2 (tanpa `floor.table.manage`/`kds.station.manage`), yang masih WIP. E2 0524 (`when` 1795617218155) harus masuk sebelum 0525 (1795617701872); kalau terbalik, 0524 dilewati di DB yang sudah 0525. `idx` 524 bentrok, jadikan 0525 `idx` 525 dan sambung `prevId`.
+8. **Langkah 1:** `apps/api/src/edge/catalog-puller.ts`: `replayOpen` juga untuk stream pajak; `apps/api/src/edge/catalog-freshness.ts` + `apps/api/src/edge/master-sync.ts`: replay terbuka/`rewind` = `taxUnsynced`, termasuk proses berjalan dan seed boot (ini juga menutup setengah P3-2).
+9. **Langkah 2:** `docs/deployment.md:486` (12 stream + epoch pajak) dan perluas `apps/api/src/test/edge-catalog-restamp-list.test.ts`. **Langkah 3:** test gagal-dulu di `apps/api/src/test/edge-catalog-v4-streams.test.ts`: rewind dengan versi hantu = jual ditahan, plus total rupiah dengan zona.
+10. P3-1 jadi bead. Semua path relatif ke `/Users/ifanshori99/Projects/legend super app/legend-1269-e1/`.
+
+Keputusan CTO: perbaiki no. 1, 2, dan setengah P3-2 (langkah 1-3) sebelum gabung; P3-1 bead. Migrasi 0525 memakai idx 525 dan prevId ke 0524 saat digabung; E2 (0524) wajib digabung lebih dulu.
+
+## Re-review 26 Nov (6ecbf4f3a): TIDAK LULUS, tiga P2 kecil
+
+Sudah benar: rewind, epoch, dan replay terbuka menahan jual saat berjalan, boot, dan cloud tak terjangkau.
+
+1. P2 `apps/api/src/edge/catalog-gate.ts:315-321`: seed gagal sekali saat boot tak diulang; offline hanya lepas lewat restart. Ulangi seed tiap `retryMs` sampai terbaca, seperti gate state (`:328-350`).
+2. P2 `apps/api/src/edge/master-sync.ts:259-260`: satu galat baca DB sesaat menahan semua stream pajak sampai tick berikut (5 menit), tanpa override. Saat berjalan: pertahankan himpunan lama + lapor; hanya boot yang gagal tertutup.
+3. P2 `docs/deployment.md:486`: tidak ada langkah bila tahanan sudah aktif dan cloud tak terjangkau. Tulis: (i) uji cloud terjangkau dari edge dan simpan `watermark` + `last_success_at` 3 stream pajak sebelum `UPDATE`; (ii) bila 3 stream masih `rewind` dan baris `catalog:replay:<pajak>` belum ada, kembalikan nilai itu lalu restart API (aturan terakhir, batas 24 jam), rewind ulang saat online; (iii) bila baris replay sudah ada, jangan edit; sambungkan internet cadangan. Keputusan CTO: (ii) hanya dengan izin owner tertulis dan dicatat di log insiden.
+4. Test gagal-dulu: `edge-catalog-v4-streams.test.ts` offline tanpa rewind tetap menjual (tunggu tick selesai; `waitFor([])` lolos seketika) dan galat baca DB saat berjalan tidak menahan; `edge-catalog-gate-runtime.test.ts` seed gagal sekali lalu pulih offline.
+5. P3 (bead): konfirmasi replay menunggu tick berikut (`master-sync.ts:992`); `CATALOG_SCHEMA_REVISION` naik menulis epoch sebelum menghubungi cloud (`catalog-puller.ts:497-503`). Skrip teruji untuk replay aktif lalu cloud mati: kartu.
+6. Halaman pajak pertama ditolak: aman, tanpa kartu.

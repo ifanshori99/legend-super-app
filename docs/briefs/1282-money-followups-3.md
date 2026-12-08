@@ -1,0 +1,15 @@
+# 1282 Tiga lanjutan uang (P2, tingkat K)
+
+Dasar: `int/rc2` a990f361c. Setup per kartu: `git worktree add ../<wt> -b <cabang> a990f361c`, `pnpm install --frozen-lockfile`, `pnpm dev:prepare` (gagal: lapor, jangan reset DB).
+
+Aturan: jangan sampai rugi (tidak ada pihak dibayar lebih, outlet tidak rugi; ragu = pilih yang membatasi, catat). Test gagal-dulu. Jam DB, data hanya tenant buatan test. Commit WIP tiap langkah, jangan push, jangan `git stash`. Tanpa UI baru (bila perlu layar: catat sebagai kartu, kerjakan API saja).
+
+| Kartu | Worktree / cabang | Isi |
+|---|---|---|
+| legend-3yi4x | `../legend-fix-3yi4x` / `fix/3yi4x` | `bd show legend-3yi4x`. Audit `order_issue.held_by_refund_hold` dan `order_issue.held_replay_failed` (dari 77vru, `order-recovery-refund.ts`, `replayHeldRecoveryRefunds`) belum terlihat finance. (1) Tampilkan issue yang masih tertahan/gagal replay di daftar tindak lanjut API `system-refund-followup.ts` (alasan, jumlah diminta, hold id); hilang otomatis saat refund terajukan. (2) Alarm ke supervisor outlet untuk `held_replay_failed` (pola `settleSystemRefundFailure`, idempoten). (3) Sweeper worker cloud: issue berblokir yang hold-nya sudah tertutup tapi refund belum diajukan → `replayHeldRecoveryRefunds` (isolate), idempoten, jam DB; sapu terbatas (batch). Test: tertahan tampil; gagal replay → alarm sekali; sweeper mengajukan sekali walau jalan dua kali; tidak pernah bayar lebih dari ruang. |
+| legend-5p09a | `../legend-fix-5p09a` / `fix/5p09a` | `bd show legend-5p09a` + review 1237 r2 (`docs/qa/*1237*`). `payroll-payout-withdraw.service.ts` ~:119-169: usulan payout yang ditarik tanpa usulan baru, lalu owner mengubah item langsung, tidak terdeteksi recon. Tinggalkan jejak per item saat withdraw sehingga recon menandai/ menolak ubah langsung item yang pernah ditarik (pilih yang membatasi). Plus P3: test forged-item pakai nama file bukti berbeda; P3-2 urutan waktu nama flag di recon (~:724-734, ~:1986-1990). Migrasi hanya bila perlu (nomor 0550, koordinasi: kartu lain gelombang ini tanpa migrasi). |
+| legend-4ixab | `../legend-fix-4ixab` / `fix/4ixab` | `bd show legend-4ixab`. `payment-recurring.service.ts` ~:1394: resume dikonfirmasi DOIT lalu guard `CANCEL_PENDING` menolak CONFLICT → DOIT menagih, baris tetap CANCEL_PENDING. Pilih: cek marker CANCEL_PENDING di bawah row lock SEBELUM panggilan resume ke DOIT (utama), dan bila tetap terjadi sesudah konfirmasi: tulis `needs_reconcile` eksplisit + alarm (jangan diam). Test dengan fake DOIT (`payment-webhook-fake-doit.ts`): cancel pending lalu resume → DOIT tidak dipanggil; race sesudah konfirmasi → needs_reconcile + alarm. |
+
+Berkas bersama (`worker-main.ts`, `events/catalog.ts`): seminimal mungkin, sebut di laporan.
+
+Verifikasi per cabang: `LEGEND_TEST_FILES="<test baru + test terkait>" heavy pnpm test`, `heavy pnpm --filter @starter/api typecheck` (tsc maks 1 sekaligus; antre), prettier + eslint, `pnpm db:generate` kosong (kecuali migrasi 5p09a). Laporan maks 8 baris: commit, test, berkas bersama, keputusan terbuka.

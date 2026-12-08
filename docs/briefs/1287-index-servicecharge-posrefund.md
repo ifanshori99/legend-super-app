@@ -1,0 +1,15 @@
+# 1287 Tiga kartu: index held, service charge ke slip, refund QRIS POS belum dibayar
+
+Dasar: `int/rc2` 4a399220e. Setup per kartu: `git worktree add ../<wt> -b <cabang> 4a399220e`, `pnpm install --frozen-lockfile`, `pnpm dev:prepare` (gagal: lapor, jangan reset DB).
+
+Aturan: jangan sampai rugi (tidak ada pihak dibayar lebih, outlet tidak rugi; ragu = pilih yang membatasi, catat). Test gagal-dulu. Jam DB, data hanya tenant buatan test. Commit WIP tiap langkah, jangan push, jangan `git stash`, jangan hapus worktree. Tanpa UI baru. Migrasi: hanya orvzn memakai 0551; dua kartu lain tanpa migrasi.
+
+| Kartu | Worktree / cabang | Isi |
+|---|---|---|
+| legend-orvzn (S) | `../legend-fix-orvzn` / `fix/orvzn` | `bd show legend-orvzn`. Index `order_issue_charges (tenant_id, order_id)` lewat migrasi 0551 (cek index serupa belum ada; ikuti pola index di `apps/api/src/db/schema` + `pnpm db:generate`). Bukti EXPLAIN seed besar: query join order_issue_charges per order memakai index (test pola `order-recovery-held-cost-nu06m.test.ts` ada di cabang `fix/nu06m`; boleh salin seed seperlunya, jangan ubah `order-recovery-held.ts`). Registry `data-import-registry.test.ts` hanya bila migrasi menulis baris (index tidak). |
+| legend-uqa8l (K, pajak) | `../legend-fix-uqa8l` / `fix/uqa8l` | `bd show legend-uqa8l`, konteks legend-tz9hb (`payroll-run-service-charge.ts`, `payroll-service-charge.service.ts`). Share service charge per karyawan dari pool distributed masuk slip sebagai baris penghasilan service charge, ikut total run dan bruto PPh21 (penghasilan kena pajak; ragu = ikut dihitung). Lalu cabut guard `PAYROLL_SERVICE_CHARGE_NOT_WIRED`. Reversal run: baris slip hilang, pool kembali approved (sudah ada). Test: jumlah share di slip = pool dibagi (tidak lebih), PPh21 naik sesuai, simulate dua kali tidak dobel, reversal bersih. Jangan buat route distribute. |
+| legend-4itg8 (K, uang; API saja) | `../legend-fix-4itg8` / `fix/4itg8` | `bd show legend-4itg8`, `apps/api/src/services/pos-refund-gateway.ts`. (1) Daftar WS-05 finance "bagian gateway refund POS belum dibayar": shortfall cap (`pos_order.refund_gateway_shortfall`), baris gateway tanpa intent, request rejected/expired; hilang saat request terbayar/diajukan ulang. Pola daftar tindak lanjut `system-refund-followup.ts` + permission yang sama. (2) Respons refund POS memuat `gatewayRefunds[{refundId, amountIdr, status}]` (DTO di `packages/shared/src/types/api.ts`). Teks struk/UI: catat untuk kartu UI, jangan dibuat. Test: tiga sumber muncul, hilang saat dibayar, tenant lain tidak terlihat, jumlah tidak melebihi bagian gateway. |
+
+Berkas bersama (`worker-main.ts`, `events/catalog.ts`, `routes/index.ts`, `types/api.ts`): seminimal mungkin, sebut di laporan.
+
+Verifikasi per cabang: `LEGEND_TEST_FILES="<test baru + test terkait>" heavy pnpm test`, `heavy pnpm --filter @starter/api typecheck` (shared berubah: juga `@starter/web`), prettier + eslint, `pnpm db:generate` kosong (kecuali orvzn sesudah generate). Laporan maks 8 baris: commit, test, berkas bersama, keputusan terbuka.
